@@ -32,9 +32,6 @@ const ADJ: Array[Array] = [[2], [2], [0, 1, 4], [4], [2, 3, 5], [4]]
 # --- Strojenie balansu ---
 const MOVE_TIME := 1.3         # sekundy na przejscie do sasiedniego pomieszczenia
 const PRES_STEP := 13.0        # co ile sekund obecnosc przesuwa sie o jedno pomieszczenie
-const GEN_FROM_NIGHT := 2
-const ANT_FROM_NIGHT := 3
-const PRES_FROM_FRAGS := 1
 
 const C_HOT := Color(1.0, 0.75, 0.25)
 const C_ODD := Color(0.75, 0.55, 1.0)
@@ -67,6 +64,12 @@ var act_total := 1.0
 var flicker := 0.0
 var font_k := 1.0
 
+# straszaki: rzeczy, ktore monitor pokazuje, choc ich nie ma (ustawia main.gd)
+var fake_room := -1           # falszywy alarm: pomieszczenie swieci jak przy obecnosci
+var ghost_dot := false        # drugi znacznik obok operatora na miniaturze
+var label_room := -1          # podpis pomieszczenia na chwile zmienia tresc
+var label_text := ""
+
 
 func _init() -> void:
 	visited.resize(RECTS.size())
@@ -85,19 +88,33 @@ func start_night(night: int, length: float) -> void:
 	antenna_ok = true
 	pres_room = -1
 	enc_active = false
+	fake_room = -1
+	ghost_dot = false
+	label_room = -1
 	act_id = ""
 	visited[R_RADIO] = true
 
 	schedule.clear()
-	if night >= GEN_FROM_NIGHT and randf() < 0.6:
-		schedule.append({"t": length * randf_range(0.2, 0.7), "kind": "gen"})
-	if night >= ANT_FROM_NIGHT and randf() < 0.5:
-		schedule.append({"t": length * randf_range(0.15, 0.8), "kind": "ant"})
-	if frags >= PRES_FROM_FRAGS:
-		@warning_ignore("integer_division")
-		var visits := 1 + frags / 6
-		for i in visits:
-			schedule.append({"t": length * randf_range(0.12, 0.85), "kind": "pres"})
+	# pierwsze noce sa wyrezyserowane: jedna nowa rzecz na noc
+	match night:
+		1:
+			pass                                     # tylko radio
+		2:
+			schedule.append({"t": length * 0.3, "kind": "gen"})
+		3:
+			schedule.append({"t": length * 0.35, "kind": "pres_first"})
+		4:
+			schedule.append({"t": length * 0.3, "kind": "ant"})
+			schedule.append({"t": length * randf_range(0.5, 0.8), "kind": "pres"})
+		_:
+			if randf() < 0.6:
+				schedule.append({"t": length * randf_range(0.2, 0.7), "kind": "gen"})
+			if randf() < 0.5:
+				schedule.append({"t": length * randf_range(0.15, 0.8), "kind": "ant"})
+			@warning_ignore("integer_division")
+			var visits := 1 + frags / 6
+			for i in visits:
+				schedule.append({"t": length * randf_range(0.12, 0.85), "kind": "pres"})
 	schedule.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["t"]) < float(b["t"]))
 
 
@@ -286,6 +303,9 @@ func _fire(kind: String) -> void:
 				message.emit("Sygnał siadł. Coś jest nie tak z anteną na dachu.")
 		"pres":
 			spawn_presence(-1)
+		"pres_first":
+			# pierwsza wizyta zawsze zaczyna sie daleko od radia
+			spawn_presence(R_STORE if op_room != R_STORE else R_BASE)
 
 
 func _finish(id: String) -> void:
@@ -331,8 +351,10 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 			if seen:
 				fill = cd.darkened(0.62) if power else Color(0.022, 0.026, 0.032)
 			c.draw_rect(r, fill)
-		if pres_room == i:
+		if pres_room == i or fake_room == i:
 			var a := 0.16 + 0.08 * sin(flicker * 11.0) + 0.05 * sin(flicker * 3.7)
+			if mini:
+				a = 0.5 + 0.25 * sin(flicker * 11.0)   # na miniaturze musi byc widac od razu
 			c.draw_rect(r, Color(C_ODD, a))
 		if i != R_ROOF:
 			c.draw_rect(r, cd, false, 1.0 if mini else 2.0)
@@ -346,7 +368,10 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 		# zawartosc
 		if seen:
 			_draw_contents(c, i, r, cm, cd)
-			c.draw_string(font, r.position + Vector2(10, 22), NAMES[i], HORIZONTAL_ALIGNMENT_LEFT, -1, int(15 * font_k), ct)
+			if label_room == i:
+				c.draw_string(font, r.position + Vector2(10, 22), label_text, HORIZONTAL_ALIGNMENT_LEFT, -1, int(15 * font_k), C_ODD)
+			else:
+				c.draw_string(font, r.position + Vector2(10, 22), NAMES[i], HORIZONTAL_ALIGNMENT_LEFT, -1, int(15 * font_k), ct)
 		elif i == R_ROOF:
 			c.draw_string(font, r.position + Vector2(10, 22), "DACH  ?", HORIZONTAL_ALIGNMENT_LEFT, -1, int(15 * font_k), ct)
 		else:
@@ -354,7 +379,7 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 
 		# sylwetka: widac ja tylko przez chwile
 		# obecnosci nie widac wprost: monitor pokazuje tylko zaklocenie obrazu w tym pomieszczeniu
-		if pres_room == i:
+		if pres_room == i or fake_room == i:
 			var tick := int(flicker * 14.0)
 			var stripes := 12 if enc_active else 7
 			for j in stripes:
@@ -393,6 +418,8 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 	var p := o + op_pos() * k
 	if mini:
 		c.draw_rect(Rect2(p - Vector2(3, 7), Vector2(6, 7)), C_HOT)
+		if ghost_dot:
+			c.draw_rect(Rect2(p + Vector2(-13, -7), Vector2(6, 7)), C_ODD)
 	else:
 		# prosta animacja chodu: tulow podskakuje, nogi sie rozchodza
 		var walking := not op_path.is_empty()
@@ -422,7 +449,7 @@ func _draw_contents(c: CanvasItem, i: int, r: Rect2, cm: Color, cd: Color) -> vo
 				c.draw_line(Vector2(r.position.x + 24.0, y), Vector2(r.position.x + 150.0, y), cd, 3.0)
 				c.draw_rect(Rect2(r.position.x + 34.0 + j * 30.0, y - 16.0, 22.0, 14.0), cd)
 		R_HALL:
-			var open := pres_room == R_HALL
+			var open := pres_room == R_HALL or fake_room == R_HALL
 			var door := Rect2(r.end.x - 44.0, fl - 84.0, 30.0, 84.0)
 			c.draw_rect(door, Color(C_ODD, 0.25) if open else cd)
 			c.draw_rect(door, cd, false, 2.0)

@@ -1,5 +1,5 @@
 extends Control
-## NASLUCH - prototyp 0.6 (styl "monitor stacji": crt.gdshader + czcionka VT323)
+## NASLUCH - prototyp 0.7 (samouczek, podpowiedzi, dziennik testow, straszaki: interfejs klamie)
 ## Nowe: wygodniejsze strojenie (przyspieszenie klawiszy, AFC, skaner),
 ## pasmo glebokie z nowymi typami sygnalow, kolejne automaty, fragmenty 9-16.
 
@@ -25,7 +25,7 @@ const COMBO_WINDOW := 5.0         # ile sekund trwa seria po dekodowaniu
 const COMBO_STEP := 0.1           # +10% za kazdy sygnal w serii (maks. 10)
 const AUTO_RATE := 0.25           # szybkosc automatu na poziom
 const ANOMALY_FROM_SHIFT := 2
-const EVENTS_FROM_SHIFT := 3
+const EVENTS_FROM_SHIFT := 4
 const EVENT_TIME := 12.0
 const ANOMALY_LIFE := 25.0
 const DEEP_MULT := 2.0            # mnoznik danych w pasmie glebokim
@@ -77,6 +77,23 @@ const RARE: Array[String] = ["stacja numeryczna", "nieznane źródło", "transmi
 const DEEP_COMMON: Array[String] = ["wzorzec czasu", "sonar pasywny", "kabel podmorski", "okręt podwodny", "sejsmograf", "latarnia głębinowa"]
 const DEEP_RARE: Array[String] = ["rozkaz szyfrowany", "głos spod lodu", "sygnał bez nadawcy"]
 
+# straszaki: im wiecej fragmentow i nocy, tym czesciej interfejs klamie
+const SCARE_FROM_NIGHT := 3
+const SCARE_GAP_MIN := 16.0
+const SCARE_GAP_MAX := 34.0
+const GHOST_LINES: Array[String] = [
+	"wiemy, że tam siedzisz.",
+	"nie odwracaj się.",
+	"ktoś zapalił światło w korytarzu.",
+	"policz sygnały jeszcze raz.",
+	"twoja zmiana już się kiedyś skończyła.",
+	"słyszymy, jak oddychasz.",
+	"zostaw to. idź spać.",
+	"on też patrzył w miniaturę.",
+]
+const READOUT_WORDS: Array[String] = ["SŁUCHAMY", "JESTEŚ SAM?", "NIE STRÓJ", "K-7"]
+const ROOM_WORDS: Array[String] = ["WYŻEJ", "NIE ŚPIJ", "SŁUCHAMY", "POLICZ", "OTWARTE", "GŁĘBIEJ"]
+
 # szepty: nagroda za udane spotkanie, po kolei
 const WHISPERS: Array[String] = [
 	"Dobrze słuchasz.",
@@ -113,6 +130,7 @@ const FRAGMENTS: Array[String] = [
 
 # --- Stale techniczne ---
 const SAVE_PATH := "user://save.cfg"
+const LOG_PATH := "user://playtest_log.txt"   # dziennik testow: co gracz robil i kiedy
 const SCREEN := Vector2(1280, 720)
 const BAND := Rect2(90, 190, 1100, 230)
 const MIX_RATE := 22050.0
@@ -227,6 +245,24 @@ var font_k := 1.0
 var crt_mat: ShaderMaterial
 var glitch := 0.0
 var dim := 0.0
+var dim_kick := 0.0
+
+# samouczek pierwszej nocy (99 = zakonczony) i jednorazowe podpowiedzi
+var tut := 99
+var hint_text := ""
+var hint_t := 0.0
+var lock_logged := false
+
+var scare_cd := 25.0
+var scare_kind := ""
+var scare_t := 0.0
+var scare_text := ""
+var scare_dir := 1.0
+var knock_left := 0
+var knock_t := 0.0
+var glitch_kick := 0.0
+var penalties := 0            # ile razy tej nocy cos usiadlo do konsoli
+var force_end := false
 
 # spotkanie z obecnoscia
 var enc_on := false
@@ -267,6 +303,7 @@ func _ready() -> void:
 	enc_sig.unit = 0.2
 	_make_pattern(enc_sig, 0.8)
 	_load_game()
+	tut = 99 if (shift_no > 0 or st.flags.has("tut_done")) else 0
 
 	var gen := AudioStreamGenerator.new()
 	gen.mix_rate = MIX_RATE
@@ -418,6 +455,12 @@ func _on_reset_pressed() -> void:
 		reset_armed = true
 		btn_reset.text = "Na pewno? Kliknij ponownie"
 		return
+	# stary zapis nie ginie: zostaje jako kopia obok
+	if FileAccess.file_exists(SAVE_PATH):
+		var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+		DirAccess.copy_absolute(ProjectSettings.globalize_path(SAVE_PATH), ProjectSettings.globalize_path("user://save_backup_%s.cfg" % stamp))
+	_plog("--- NOWA GRA ---")
+	tut = 0
 	total_data = 0
 	shift_no = 0
 	band = 0
@@ -521,6 +564,17 @@ func _start_shift() -> void:
 	msg_t = 8.0
 	flash_t = 0.0
 	enc_on = false
+	hint_t = 0.0
+	lock_logged = false
+	penalties = 0
+	force_end = false
+	scare_kind = ""
+	scare_cd = randf_range(SCARE_GAP_MIN, SCARE_GAP_MAX)
+	knock_left = 0
+	if tut == 6:
+		tut = 99
+		st.flags["tut_done"] = true
+	_plog("=== START NOCY: nasluch=%.0fs noc=%.0fs poziomy=%s" % [time_left, st.night_len, str(levels)])
 	_set_state(State.NIGHT)
 
 
@@ -532,6 +586,9 @@ func _end_shift() -> void:
 	auto_targets.clear()
 	event_kind = Ev.NONE
 	just_finished = true
+	if tut < 6:
+		tut = 6
+	_plog("=== KONIEC NOCY: dane=%d sygnaly=%d seria=%d niewykorzystany_nasluch=%.0fs zegar=%s fragmenty=%d" % [shift_data, shift_count, best_combo, maxf(time_left, 0.0), _clock(), fragments_got.size()])
 	_save_game()
 	_set_state(State.STATION)
 
@@ -575,6 +632,7 @@ func _buy(i: int) -> void:
 	if total_data >= c:
 		total_data -= c
 		levels[i] += 1
+		_plog("zakup: %s -> poziom %d (zostalo %d)" % [UPS[i]["name"], levels[i], total_data])
 		_save_game()
 		_set_state(state)
 
@@ -584,7 +642,9 @@ func _refresh_buttons() -> void:
 		var b := btn_up[i]
 		var u := UPS[i]
 		if not up_unlocked(i):
-			if int(u["frag"]) > 0:
+			if int(u["shift"]) > shift_no + 2 or int(u["frag"]) >= 8:
+				b.text = "- - -"   # za daleko, zeby zaprzatac tym glowe
+			elif int(u["frag"]) > 0:
 				b.text = "[ zablokowane ]  odbierz fragmenty transmisji: %d" % int(u["frag"])
 			else:
 				b.text = "[ zablokowane ]  dostępne po nocy %d" % int(u["shift"])
@@ -627,6 +687,8 @@ func _spawn() -> void:
 	var deep := band == 1
 	var rare_chance := 0.35 if levels[U_NIGHT] > 0 else 0.15
 	var roll := randf()
+	if shift_no == 1:
+		roll = 1.0   # pierwsza noc: same zwykle, nieruchome sygnaly
 	if deep and roll < 0.22:
 		# skaczacy: co kilka sekund zmienia czestotliwosc, postep zostaje
 		s.hopper = true
@@ -648,7 +710,7 @@ func _spawn() -> void:
 		s.unit = randf_range(0.10, 0.16)
 	else:
 		s.width = 0.014
-		if randf() < 0.3:
+		if shift_no > 1 and randf() < 0.3:
 			s.drift = randf_range(0.001, 0.003) * (1.0 if randf() < 0.5 else -1.0)
 		s.value = randi_range(5, 10)
 		s.need = 1.8
@@ -912,6 +974,10 @@ func _process(delta: float) -> void:
 			want_glitch = 1.0
 		if not st.power:
 			want_dim = 1.0
+	dim_kick = maxf(dim_kick - delta * 1.5, 0.0)
+	want_dim = maxf(want_dim, dim_kick)
+	glitch_kick = maxf(glitch_kick - delta * 1.2, 0.0)
+	want_glitch = maxf(want_glitch, glitch_kick)
 	glitch = lerpf(glitch, want_glitch, clampf(delta * 6.0, 0.0, 1.0))
 	dim = lerpf(dim, want_dim, clampf(delta * 4.0, 0.0, 1.0))
 	crt_mat.set_shader_parameter("glitch", glitch)
@@ -926,6 +992,7 @@ func _night_tick(delta: float) -> void:
 	st.frags = fragments_got.size()
 	st.at_console = state == State.SHIFT
 	st.update(delta)
+	_scare_tick(delta)
 	if enc_on:
 		if st.enc_active and state == State.NIGHT:
 			_enc_tick(delta)
@@ -977,18 +1044,125 @@ func _night_tick(delta: float) -> void:
 			act_refresh = 0.15
 			_refresh_actions()
 
-	if st.night_t >= st.night_len:
+	_tutorial_tick(delta)
+
+	if force_end or st.night_t >= st.night_len:
 		_end_shift()
+
+
+func _plog(text: String) -> void:
+	var f: FileAccess
+	if FileAccess.file_exists(LOG_PATH):
+		f = FileAccess.open(LOG_PATH, FileAccess.READ_WRITE)
+	else:
+		f = FileAccess.open(LOG_PATH, FileAccess.WRITE)
+	if f == null:
+		return
+	f.seek_end()
+	f.store_line("%s  noc %2d  %6.1fs  %s" % [Time.get_time_string_from_system(), shift_no, st.night_t, text])
+	f.close()
+
+
+func _tut(step: int) -> void:
+	tut = step
+	_plog("samouczek: krok %d" % step)
+
+
+func _hint(id: String, text: String) -> void:
+	# podpowiedz pokazywana raz na cala gre
+	if st.flags.has("h_" + id):
+		return
+	st.flags["h_" + id] = true
+	hint_text = text
+	hint_t = 12.0
+	_plog("podpowiedz: " + id)
+
+
+func _tutorial_tick(delta: float) -> void:
+	hint_t = maxf(hint_t - delta, 0.0)
+	match tut:
+		1:
+			if best_strength > 0.0:
+				_tut(2)
+		2:
+			if best_strength >= LOCK_THRESHOLD:
+				_tut(3)
+		3:
+			if shift_count >= 1:
+				_tut(4)
+		4:
+			if shift_count >= 3:
+				_tut(5)
+
+	if not st.power:
+		_hint("gen", "Brak zasilania. Generator stoi w PIWNICY: wstań od konsoli (Esc) i kliknij piwnicę.")
+	elif not st.antenna_ok:
+		_hint("ant", "Antena siadła. Naprawisz ją na DACHU: Esc, potem kliknij dach.")
+	if st.pres_room >= 0 and not enc_on:
+		_hint("pres", "Coś jest w stacji. Zerknij na miniaturę w rogu. Możesz tam pójść albo to zignorować.")
+
+	if not lock_logged and best_strength >= LOCK_THRESHOLD:
+		lock_logged = true
+		_plog("pierwsze zlapanie sygnalu tej nocy")
+
+
+func _current_hint() -> String:
+	if enc_on:
+		return ""
+	if hint_t > 0.0:
+		return hint_text
+	match tut:
+		0:
+			if state == State.NIGHT:
+				return "Naciśnij E, żeby usiąść do konsoli."
+		1, 2, 3, 4:
+			if state == State.NIGHT and time_left <= 0.0:
+				return "Nasłuch skończony. Kliknij SYPIALNIĘ i połóż się spać."
+			if state == State.NIGHT:
+				return "Wróć do konsoli: kliknij RADIO, potem E."
+			if tut == 1:
+				return "Kliknij w pasmo tam, gdzie słupki rosną w górkę."
+			if tut == 2:
+				return "Dostrój dokładniej: kółko myszy albo A / D. Żółty pasek ma przejść za kreskę."
+			if tut == 3:
+				return "Trzymaj. Dekoder zbiera dane."
+			return "Dobrze. Szukaj kolejnych górek. Sygnały złapane jeden po drugim dają serię."
+		5:
+			if state == State.NIGHT and time_left <= 0.0:
+				return "Nasłuch skończony. Kliknij SYPIALNIĘ i połóż się spać."
+		6:
+			if state == State.STATION:
+				return "Wydaj dane na ulepszenie. Potem zacznij następną noc."
+	return ""
+
+
+func _draw_hint() -> void:
+	var text := _current_hint()
+	if text == "":
+		return
+	var y := 102.0
+	if state == State.NIGHT:
+		y = 640.0
+	elif state == State.STATION:
+		y = 278.0
+	var size_px := int(21 * font_k)
+	var w := font.get_string_size("> " + text, HORIZONTAL_ALIGNMENT_LEFT, -1, size_px).x
+	var x := (SCREEN.x - w) * 0.5
+	draw_rect(Rect2(x - 14.0, y - size_px + 2.0, w + 28.0, size_px + 8.0), Color(0.0, 0.0, 0.0, 0.8))
+	var pulse := 0.75 + 0.25 * sin(Time.get_ticks_msec() * 0.006)
+	draw_string(font, Vector2(x, y), "> " + text, HORIZONTAL_ALIGNMENT_LEFT, -1, size_px, Color(C_HOT, pulse))
 
 
 func _say(text: String) -> void:
 	msg_text = text
 	msg_t = 9.0
+	_plog("komunikat: " + text)
 	_log("... %s" % text if not text.begins_with("...") else text)
 
 
 func _leave_console() -> void:
 	dragging = false
+	_plog("wstaje od konsoli (nasluch zostalo %.0fs, dane %d)" % [maxf(time_left, 0.0), shift_data])
 	_set_state(State.NIGHT)
 
 
@@ -1018,6 +1192,9 @@ func _do_action(id: String) -> void:
 	match id:
 		"console":
 			if st.op_room == Station.R_RADIO and not st.is_moving() and st.power and time_left > 0.0:
+				_plog("siada do konsoli")
+				if tut == 0:
+					_tut(1)
 				_set_state(State.SHIFT)
 		"sleep":
 			if not sleep_armed:
@@ -1040,6 +1217,7 @@ func _enc_start() -> void:
 	sleep_armed = false
 	act_refresh = 0.0
 	_blip(70.0, 0.6)
+	_plog("SPOTKANIE start w: %s" % Station.NAMES[st.op_room])
 	if not st.flags.has("enc_seen"):
 		st.flags["enc_seen"] = true
 		_say("Podręczny odbiornik łapie coś bardzo blisko. Dostrój się do tego, zanim ono dostroi się do ciebie.")
@@ -1081,6 +1259,7 @@ func _enc_tick(delta: float) -> void:
 
 func _enc_end(success: bool) -> void:
 	enc_on = false
+	_plog("SPOTKANIE koniec: %s (zostalo %.1fs)" % ["WYGRANE" if success else "przegrane", maxf(enc_left, 0.0)])
 	st.resolve_presence(success)
 	if success:
 		var n := int(st.flags.get("whispers", 0))
@@ -1100,15 +1279,112 @@ func _enc_end(success: bool) -> void:
 
 func _on_thud() -> void:
 	_blip(90.0, 0.5)
+	dim_kick = 1.0   # swiatla mrugaja
 
 
 func _on_penalty() -> void:
-	@warning_ignore("integer_division")
-	var lost := shift_data * 3 / 10
-	shift_data -= lost
+	# kazde kolejne dojscie do konsoli tej samej nocy boli bardziej; trzecie konczy noc
+	penalties += 1
 	flash_t = 0.9
 	_blip(55.0, 0.9)
-	_say("Coś siedziało przy konsoli. Część zapisów jest nieczytelna. (-%d)" % lost)
+	if penalties >= 3:
+		var all := shift_data
+		shift_data = 0
+		force_end = true
+		_say("Budzisz się rano przy konsoli. Nie pamiętasz nocy. Taśmy są czyste. (-%d)" % all)
+		return
+	@warning_ignore("integer_division")
+	var lost := shift_data * (3 if penalties == 1 else 5) / 10
+	shift_data -= lost
+	if penalties == 1:
+		_say("Coś siedziało przy konsoli. Część zapisów jest nieczytelna. (-%d)" % lost)
+	else:
+		_say("Znowu tu było. Połowa taśm jest pusta. Trzeci raz nie skończy się na taśmach. (-%d)" % lost)
+
+
+func dread() -> float:
+	# 0 = spokoj, 1 = stacja jest juz bardziej ich niz twoja
+	if shift_no < SCARE_FROM_NIGHT:
+		return 0.0
+	return clampf((fragments_got.size() + (shift_no - 2) * 0.5) / 12.0, 0.1, 1.0)
+
+
+func _scare_tick(delta: float) -> void:
+	if knock_left > 0:
+		knock_t -= delta
+		if knock_t <= 0.0:
+			knock_left -= 1
+			knock_t = 0.38
+			_blip(75.0, 0.22)
+
+	if scare_kind != "":
+		scare_t -= delta
+		match scare_kind:
+			"ghost_dial":
+				if state == State.SHIFT:
+					dial = clampf(dial + scare_dir * 0.035 * delta, 0.0, 1.0)
+			"false_alarm":
+				if not st.is_moving() and st.op_room == st.fake_room:
+					scare_t = 0.0
+					_say("Nic tu nie ma. Miniatura pokazywała co innego.")
+		if scare_t <= 0.0:
+			_scare_end()
+
+	var d := dread()
+	if d <= 0.0 or enc_on or scare_kind != "":
+		return
+	scare_cd -= delta * (0.5 + d)
+	if scare_cd <= 0.0:
+		scare_cd = randf_range(SCARE_GAP_MIN, SCARE_GAP_MAX)
+		var pool: Array[String] = ["knock", "label"]
+		if state == State.SHIFT and st.power and time_left > 0.0:
+			pool = ["ghost_log", "knock", "readout", "spike", "ghost_dial", "second_dot"]
+			if d >= 0.3 and st.pres_room < 0:
+				pool.append("false_alarm")
+		_scare_start(pool.pick_random())
+
+
+func _scare_start(kind: String) -> void:
+	scare_kind = kind
+	_plog("straszak: " + kind)
+	match kind:
+		"ghost_log":
+			_log("... " + GHOST_LINES.pick_random())
+			scare_kind = ""
+		"knock":
+			knock_left = 3
+			knock_t = 0.0
+			scare_kind = ""
+		"readout":
+			scare_text = READOUT_WORDS.pick_random()
+			scare_t = 1.3
+			glitch_kick = 0.5
+		"spike":
+			scare_t = 2.2
+			glitch_kick = 0.3
+		"ghost_dial":
+			scare_dir = 1.0 if randf() < 0.5 else -1.0
+			scare_t = 1.6
+		"second_dot":
+			st.ghost_dot = true
+			scare_t = 2.5
+		"false_alarm":
+			var rooms: Array[int] = [Station.R_STORE, Station.R_BASE, Station.R_HALL, Station.R_BED]
+			st.fake_room = rooms.pick_random()
+			scare_t = 8.0
+			_on_thud()
+		"label":
+			var r := randi_range(1, 5)
+			st.label_room = r
+			st.label_text = ROOM_WORDS[r]
+			scare_t = 3.0
+
+
+func _scare_end() -> void:
+	scare_kind = ""
+	st.fake_room = -1
+	st.ghost_dot = false
+	st.label_room = -1
 
 
 func _on_action_done(id: String) -> void:
@@ -1315,6 +1591,7 @@ func _draw() -> void:
 			_draw_station()
 		State.NIGHT:
 			_draw_night()
+	_draw_hint()
 	if flash_t > 0.0 and (state == State.SHIFT or state == State.NIGHT):
 		draw_rect(Rect2(Vector2.ZERO, SCREEN), Color(0.85, 0.75, 1.0, minf(flash_t, 0.8)))
 	if state == State.TITLE or state == State.STATION:
@@ -1324,16 +1601,9 @@ func _draw() -> void:
 
 func _draw_title() -> void:
 	_text(Vector2(0, 250), "NASŁUCH", 96, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	_text(Vector2(0, 310), "prototyp 0.6", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	var y := 380.0
-	for line in [
-		"Kliknij lub przeciągnij myszą po paśmie: szybki skok w dowolne miejsce.",
-		"A / D: stuknięcie = precyzyjnie, przytrzymanie = coraz szybciej. Kółko myszy i Shift: dostrajanie.",
-		"Utrzymaj wskaźnik na sygnale, aż się zdekoduje. Dekodowanie jeden po drugim buduje serię.",
-		"Esc: odejdź od konsoli. W stacji klikaj pomieszczenia. Przy konsoli zerkaj na miniaturę w rogu.",
-	]:
-		_text(Vector2(0, y), line, 19, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-		y += 34.0
+	_text(Vector2(0, 310), "prototyp 0.7", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 400), "Nocna zmiana na odludnej stacji nasłuchowej.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 436), "Słuchaj uważnie.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	if shift_no > 0:
 		_text(Vector2(0, 540), "Zapisana gra: przetrwane noce: %d, dane: %d" % [shift_no, total_data], 18, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 
@@ -1350,7 +1620,10 @@ func _draw_shift() -> void:
 	_text(Vector2(790, 70), "DANE: %d" % shift_data, 28, pm, HORIZONTAL_ALIGNMENT_RIGHT, 400)
 
 	# czestotliwosc
-	_text(Vector2(0, 150), _mhz(dial), 44, C_HOT, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	if scare_kind == "readout":
+		_text(Vector2(0, 150), scare_text, 44, C_ODD, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	else:
+		_text(Vector2(0, 150), _mhz(dial), 44, C_HOT, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 
 	# widmo
 	draw_rect(BAND, Color(0.0, 0.0, 0.0, 0.5))
@@ -1380,6 +1653,14 @@ func _draw_shift() -> void:
 		var px := BAND.position.x + i * bw
 		var ph := h * BAND.size.y
 		draw_rect(Rect2(px + 1.0, BAND.end.y - ph, bw - 2.0, ph), pm.lerp(pd, 1.0 - h).lerp(C_ODD, odd).lerp(C_HOT, hot))
+
+	# straszak: cos stroi sie dokladnie tam, gdzie ty
+	if scare_kind == "spike":
+		var sx := BAND.position.x + dial * BAND.size.x
+		var wob := 6.0 * sin(Time.get_ticks_msec() * 0.03)
+		draw_rect(Rect2(sx - 5.0, BAND.position.y + 8.0 + wob, 10.0, BAND.size.y - 8.0 - wob), Color(C_ODD, 0.85))
+		draw_rect(Rect2(sx - 16.0, BAND.position.y + 90.0, 8.0, BAND.size.y - 90.0), Color(C_ODD, 0.5))
+		draw_rect(Rect2(sx + 8.0, BAND.position.y + 90.0, 8.0, BAND.size.y - 90.0), Color(C_ODD, 0.5))
 
 	# znaczniki automatow
 	for a in auto_targets:
@@ -1461,7 +1742,7 @@ func _draw_shift() -> void:
 		_text(Vector2(BAND.position.x, BAND.get_center().y), "BRAK ZASILANIA", 40, C_HOT, HORIZONTAL_ALIGNMENT_CENTER, BAND.size.x)
 		_text(Vector2(BAND.position.x, BAND.get_center().y + 36.0), "Esc: odejdź od konsoli i sprawdź generator", 18, pd, HORIZONTAL_ALIGNMENT_CENTER, BAND.size.x)
 	elif not st.antenna_ok:
-		_text(Vector2(90, 108), "ANTENA USZKODZONA - okno strojenia o połowę węższe", 16, C_HOT)
+		_text(Vector2(BAND.position.x + 12.0, BAND.end.y - 12.0), "ANTENA USZKODZONA - okno strojenia o połowę węższe", 16, C_HOT)
 
 
 func _draw_night() -> void:
