@@ -65,6 +65,7 @@ var act_id := ""
 var act_left := 0.0
 var act_total := 1.0
 var flicker := 0.0
+var font_k := 1.0
 
 
 func _init() -> void:
@@ -302,6 +303,10 @@ func _finish(id: String) -> void:
 
 # ---------------------------------------------------------------- rysowanie
 
+func _rnd(n: int) -> float:
+	return fposmod(sin(float(n) * 12.9898) * 43758.5453, 1.0)
+
+
 func _anchor(i: int) -> Vector2:
 	var r := RECTS[i]
 	return Vector2(r.get_center().x, r.end.y - 10.0)
@@ -314,6 +319,7 @@ func op_pos() -> Vector2:
 
 
 func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color, cd: Color) -> void:
+	var ct := cd.lerp(cm, 0.5)   # kolor podpisow: jasniejszy niz ramki
 	var blink := sin(flicker * 7.0) > 0.0
 	for i in RECTS.size():
 		var r := Rect2(o + RECTS[i].position * k, RECTS[i].size * k)
@@ -340,18 +346,29 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 		# zawartosc
 		if seen:
 			_draw_contents(c, i, r, cm, cd)
-			c.draw_string(font, r.position + Vector2(10, 22), NAMES[i], HORIZONTAL_ALIGNMENT_LEFT, -1, 14, cd)
+			c.draw_string(font, r.position + Vector2(10, 22), NAMES[i], HORIZONTAL_ALIGNMENT_LEFT, -1, int(15 * font_k), ct)
 		elif i == R_ROOF:
-			c.draw_string(font, r.position + Vector2(10, 22), "DACH  ?", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(cd, 0.8))
+			c.draw_string(font, r.position + Vector2(10, 22), "DACH  ?", HORIZONTAL_ALIGNMENT_LEFT, -1, int(15 * font_k), ct)
 		else:
-			c.draw_string(font, r.position + Vector2(0, r.size.y * 0.5 + 8.0), "?", HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 26, Color(cd, 0.5))
+			c.draw_string(font, r.position + Vector2(0, r.size.y * 0.5 + 8.0), "?", HORIZONTAL_ALIGNMENT_CENTER, r.size.x, int(26 * font_k), Color(ct, 0.7))
 
 		# sylwetka: widac ja tylko przez chwile
-		# podczas spotkania stoi tuz obok i nie znika
-		if pres_room == i and (enc_active or sin(flicker * 3.1) > 0.55):
-			var sa := (0.45 + 0.15 * sin(flicker * 9.0)) if enc_active else 0.22
-			c.draw_rect(Rect2(r.get_center().x + 46.0, r.end.y - 74.0, 13.0, 66.0), Color(C_ODD, sa))
-			c.draw_circle(Vector2(r.get_center().x + 52.5, r.end.y - 82.0), 7.0, Color(C_ODD, sa))
+		# obecnosci nie widac wprost: monitor pokazuje tylko zaklocenie obrazu w tym pomieszczeniu
+		if pres_room == i:
+			var tick := int(flicker * 14.0)
+			var stripes := 12 if enc_active else 7
+			for j in stripes:
+				var h1 := _rnd(tick * 7 + j * 13)
+				var h2 := _rnd(tick * 3 + j * 29 + 5)
+				var h3 := _rnd(tick + j * 41 + 11)
+				var sw := r.size.x * (0.15 + 0.5 * h1)
+				var sx := r.position.x + (r.size.x - sw) * h2
+				if enc_active:
+					# podczas spotkania zaklocenie zbiera sie w slup tuz obok operatora
+					sw = 18.0 + 40.0 * h1
+					sx = r.get_center().x + 34.0 + 30.0 * (h2 - 0.5)
+				var sy := r.position.y + 6.0 + (r.size.y - 16.0) * h3
+				c.draw_rect(Rect2(sx, sy, sw, 2.0 + 5.0 * h1), Color(C_ODD, 0.18 + 0.4 * h2))
 
 	# alarmy (widoczne takze na miniaturze)
 	if not power and blink:
@@ -377,8 +394,14 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 	if mini:
 		c.draw_rect(Rect2(p - Vector2(3, 7), Vector2(6, 7)), C_HOT)
 	else:
-		c.draw_rect(Rect2(p - Vector2(6, 30), Vector2(12, 30)), C_HOT)
-		c.draw_circle(p - Vector2(0, 38), 7.0, C_HOT)
+		# prosta animacja chodu: tulow podskakuje, nogi sie rozchodza
+		var walking := not op_path.is_empty()
+		var step := sin(flicker * 16.0) if walking else 0.0
+		var bob := absf(step) * 2.0
+		c.draw_rect(Rect2(p - Vector2(6, 32 + bob), Vector2(12, 20)), C_HOT)
+		c.draw_circle(p - Vector2(0, 40 + bob), 7.0, C_HOT)
+		c.draw_rect(Rect2(p + Vector2(-6 - 3.0 * step, -12), Vector2(5, 12)), C_HOT)
+		c.draw_rect(Rect2(p + Vector2(1 + 3.0 * step, -12), Vector2(5, 12)), C_HOT)
 
 
 func _draw_contents(c: CanvasItem, i: int, r: Rect2, cm: Color, cd: Color) -> void:

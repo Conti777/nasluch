@@ -1,5 +1,5 @@
 extends Control
-## NASLUCH - prototyp 0.5 (przekroj stacji: station.gd, spotkania)
+## NASLUCH - prototyp 0.6 (styl "monitor stacji": crt.gdshader + czcionka VT323)
 ## Nowe: wygodniejsze strojenie (przyspieszenie klawiszy, AFC, skaner),
 ## pasmo glebokie z nowymi typami sygnalow, kolejne automaty, fragmenty 9-16.
 
@@ -9,6 +9,8 @@ const NIGHT_SLACK := 50.0         # o ile noc jest dluzsza niz czas nasluchu (s)
 const ST_POS := Vector2(340, 100) # polozenie przekroju na ekranie nocy
 const MINI_POS := Vector2(1040, 570)
 const MINI_K := 0.25
+const FONT_PATH := "res://fonts/VT323-Regular.ttf"
+const FONT_SCALE := 1.3           # VT323 jest drobna: wszystkie rozmiary tekstu mnozone przez to
 enum Ev { NONE, STORM, WINDOW }
 
 # --- Strojenie balansu: zmieniaj smialo ---
@@ -220,6 +222,12 @@ var flash_t := 0.0
 var sleep_armed := false
 var hum_phase := 0.0
 
+var font: Font
+var font_k := 1.0
+var crt_mat: ShaderMaterial
+var glitch := 0.0
+var dim := 0.0
+
 # spotkanie z obecnoscia
 var enc_on := false
 var enc_dial := 0.5
@@ -233,11 +241,21 @@ var enc_sig: Sig
 
 func _ready() -> void:
 	randomize()
+	# czcionka terminala; gdyby pliku nie bylo, gra dziala na domyslnej
+	font = ThemeDB.fallback_font
+	if ResourceLoader.exists(FONT_PATH):
+		font = load(FONT_PATH)
+		font_k = FONT_SCALE
+	var th := Theme.new()
+	th.default_font = font
+	theme = th
+	_style_buttons()
 	levels.resize(UPS.size())
 	levels.fill(0)
 	noise_bars.resize(BARS)
 	_regen_bars()
 	st = Station.new()
+	st.font_k = font_k
 	st.message.connect(_say)
 	st.penalty.connect(_on_penalty)
 	st.thud.connect(_on_thud)
@@ -291,7 +309,43 @@ func _ready() -> void:
 	add_child(slider)
 	_apply_volume()
 
+	# kineskop: nakladka na caly obraz
+	var layer := CanvasLayer.new()
+	layer.layer = 10
+	add_child(layer)
+	var crt := ColorRect.new()
+	crt.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	crt.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	crt_mat = ShaderMaterial.new()
+	crt_mat.shader = load("res://crt.gdshader")
+	crt.material = crt_mat
+	layer.add_child(crt)
+
 	_set_state(State.TITLE)
+
+
+func _box(bg: Color, border: Color) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = bg
+	sb.border_color = border
+	sb.set_border_width_all(2)
+	sb.set_content_margin_all(6.0)
+	return sb
+
+
+func _style_buttons() -> void:
+	# przyciski jak pola terminala: ramka w kolorze pasma, bez szarych plytek
+	var main_c := C_MAIN_DEEP if band == 1 else C_MAIN
+	var dim_c := C_DIM_DEEP if band == 1 else C_DIM
+	theme.set_stylebox("normal", "Button", _box(Color(0, 0, 0, 0.35), dim_c.lerp(main_c, 0.35)))
+	theme.set_stylebox("hover", "Button", _box(Color(main_c, 0.12), main_c))
+	theme.set_stylebox("pressed", "Button", _box(Color(main_c, 0.25), main_c))
+	theme.set_stylebox("disabled", "Button", _box(Color(0, 0, 0, 0.2), Color(dim_c, 0.5)))
+	theme.set_stylebox("focus", "Button", StyleBoxEmpty.new())
+	theme.set_color("font_color", "Button", main_c)
+	theme.set_color("font_hover_color", "Button", Color.WHITE)
+	theme.set_color("font_pressed_color", "Button", Color.WHITE)
+	theme.set_color("font_disabled_color", "Button", dim_c.lerp(main_c, 0.35))
 
 
 func _make_button(pos: Vector2, sz: Vector2, font_size: int) -> Button:
@@ -300,7 +354,7 @@ func _make_button(pos: Vector2, sz: Vector2, font_size: int) -> Button:
 	b.size = sz
 	b.focus_mode = Control.FOCUS_NONE
 	b.clip_text = true
-	b.add_theme_font_size_override("font_size", font_size)
+	b.add_theme_font_size_override("font_size", int(font_size * font_k))
 	add_child(b)
 	return b
 
@@ -406,6 +460,7 @@ func _set_state(s: State) -> void:
 		b.visible = s == State.STATION
 	pm = C_MAIN_DEEP if band == 1 else C_MAIN
 	pd = C_DIM_DEEP if band == 1 else C_DIM
+	_style_buttons()
 	_refresh_buttons()
 
 
@@ -843,6 +898,25 @@ func _process(delta: float) -> void:
 	if state == State.SHIFT or state == State.NIGHT:
 		_night_tick(delta)
 
+	# zaklocenia obrazu: im blizej obecnosci, tym gorzej
+	var want_glitch := 0.0
+	var want_dim := 0.0
+	if state == State.SHIFT or state == State.NIGHT:
+		if st.pres_room >= 0:
+			want_glitch = 0.1
+			if st.path(st.pres_room, Station.R_RADIO).size() <= 1:
+				want_glitch = 0.22
+		if enc_on:
+			want_glitch = 0.1 + 0.22 * (1.0 - clampf(enc_left / ENC_TIME, 0.0, 1.0))
+		if flash_t > 0.0:
+			want_glitch = 1.0
+		if not st.power:
+			want_dim = 1.0
+	glitch = lerpf(glitch, want_glitch, clampf(delta * 6.0, 0.0, 1.0))
+	dim = lerpf(dim, want_dim, clampf(delta * 4.0, 0.0, 1.0))
+	crt_mat.set_shader_parameter("glitch", glitch)
+	crt_mat.set_shader_parameter("dim", dim)
+
 	_fill_audio()
 	queue_redraw()
 
@@ -1224,7 +1298,10 @@ func _mhz(f: float) -> String:
 
 
 func _text(pos: Vector2, s: String, sz: int, col: Color, align := HORIZONTAL_ALIGNMENT_LEFT, w := -1.0) -> void:
-	draw_string(ThemeDB.fallback_font, pos, s, align, w, sz, col)
+	# przygaszony kolor jest dobry dla ramek, ale tekst w nim ginie pod liniami kineskopu
+	if col == pd or col == C_DIM or col == C_DIM_DEEP:
+		col = col.lerp(pm, 0.5)
+	draw_string(font, pos, s, align, w, int(sz * font_k), col)
 
 
 func _draw() -> void:
@@ -1247,7 +1324,7 @@ func _draw() -> void:
 
 func _draw_title() -> void:
 	_text(Vector2(0, 250), "NASŁUCH", 96, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	_text(Vector2(0, 310), "prototyp 0.5", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 310), "prototyp 0.6", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	var y := 380.0
 	for line in [
 		"Kliknij lub przeciągnij myszą po paśmie: szybki skok w dowolne miejsce.",
@@ -1376,7 +1453,7 @@ func _draw_shift() -> void:
 	var mr := Rect2(MINI_POS, Station.SIZE * MINI_K)
 	draw_rect(mr.grow(8.0), Color(0.0, 0.0, 0.0, 0.6))
 	draw_rect(mr.grow(8.0), pd, false, 1.0)
-	st.draw(self, MINI_POS, MINI_K, true, ThemeDB.fallback_font, pm, pd)
+	st.draw(self, MINI_POS, MINI_K, true, font, pm, pd)
 	_text(Vector2(mr.position.x - 8.0, mr.position.y - 14.0), "STACJA [Esc]", 13, pd)
 
 	if not st.power:
@@ -1392,7 +1469,7 @@ func _draw_night() -> void:
 	_text(Vector2(0, 70), _clock(), 40, C_HOT if st.night_len - st.night_t < 15.0 else pm, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(790, 70), "DANE: %d" % shift_data, 28, pm, HORIZONTAL_ALIGNMENT_RIGHT, 400)
 
-	st.draw(self, ST_POS, 1.0, false, ThemeDB.fallback_font, pm, pd)
+	st.draw(self, ST_POS, 1.0, false, font, pm, pd)
 
 	# lewy panel: gdzie jestes i co mozesz zrobic
 	_text(Vector2(40, 190), "JESTEŚ:", 15, pd)
