@@ -1,0 +1,16 @@
+# Godot 4: pamiec podreczna edytora (odtwarza sie sama)
+.godot/
+/android/
+
+# Eksporty gry
+/build/
+/export/
+*.exe
+*.pck
+*.zip
+
+# Smieci systemowe i tymczasowe
+*.tmp
+Thumbs.db
+desktop.ini
+.DS_Store

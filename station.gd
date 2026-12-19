@@ -1,0 +1,411 @@
+extends RefCounted
+## Przekroj stacji: pomieszczenia, operator, awarie i "obecnosc".
+## Nie wie nic o radiu - main.gd pyta go o stan i reaguje na sygnaly.
+
+signal message(text: String)
+signal penalty                 # obecnosc dotarla do pokoju radiowego
+signal thud                    # gluchy odglos (cos sie stalo w stacji)
+signal action_done(id: String)
+signal encounter               # operator wszedl do pomieszczenia, w ktorym cos jest
+
+const R_ROOF := 0
+const R_BED := 1
+const R_RADIO := 2
+const R_STORE := 3
+const R_HALL := 4
+const R_BASE := 5
+
+const NAMES: Array[String] = ["DACH", "SYPIALNIA", "RADIO", "MAGAZYN", "KORYTARZ", "PIWNICA"]
+# wspolrzedne lokalne przekroju (600 x 510)
+const SIZE := Vector2(600, 510)
+const RECTS: Array[Rect2] = [
+	Rect2(100, 0, 400, 90),
+	Rect2(0, 90, 300, 140),
+	Rect2(300, 90, 300, 140),
+	Rect2(0, 230, 300, 140),
+	Rect2(300, 230, 300, 140),
+	Rect2(100, 370, 400, 140),
+]
+# ktore pomieszczenia sa polaczone (drabina, schody, drzwi)
+const ADJ: Array[Array] = [[2], [2], [0, 1, 4], [4], [2, 3, 5], [4]]
+
+# --- Strojenie balansu ---
+const MOVE_TIME := 1.3         # sekundy na przejscie do sasiedniego pomieszczenia
+const PRES_STEP := 13.0        # co ile sekund obecnosc przesuwa sie o jedno pomieszczenie
+const GEN_FROM_NIGHT := 2
+const ANT_FROM_NIGHT := 3
+const PRES_FROM_FRAGS := 1
+
+const C_HOT := Color(1.0, 0.75, 0.25)
+const C_ODD := Color(0.75, 0.55, 1.0)
+
+# stan trwaly (zapisywany przez main.gd)
+var flags: Dictionary = {}
+
+# ustawiane przez main.gd co klatke
+var frags := 0
+var night_no := 0
+var can_listen := true
+var at_console := false
+
+# stan nocy
+var visited: Array[bool] = []
+var op_room := R_RADIO
+var op_path: Array[int] = []
+var op_t := 0.0
+var power := true
+var antenna_ok := true
+var pres_room := -1
+var pres_t := 0.0
+var enc_active := false       # trwa spotkanie: obecnosc stoi w miejscu
+var schedule: Array[Dictionary] = []
+var night_t := 0.0
+var night_len := 120.0
+var act_id := ""
+var act_left := 0.0
+var act_total := 1.0
+var flicker := 0.0
+
+
+func _init() -> void:
+	visited.resize(RECTS.size())
+	visited.fill(false)
+	visited[R_RADIO] = true
+
+
+func start_night(night: int, length: float) -> void:
+	night_no = night
+	night_len = length
+	night_t = 0.0
+	op_room = R_RADIO
+	op_path.clear()
+	op_t = 0.0
+	power = true
+	antenna_ok = true
+	pres_room = -1
+	enc_active = false
+	act_id = ""
+	visited[R_RADIO] = true
+
+	schedule.clear()
+	if night >= GEN_FROM_NIGHT and randf() < 0.6:
+		schedule.append({"t": length * randf_range(0.2, 0.7), "kind": "gen"})
+	if night >= ANT_FROM_NIGHT and randf() < 0.5:
+		schedule.append({"t": length * randf_range(0.15, 0.8), "kind": "ant"})
+	if frags >= PRES_FROM_FRAGS:
+		@warning_ignore("integer_division")
+		var visits := 1 + frags / 6
+		for i in visits:
+			schedule.append({"t": length * randf_range(0.12, 0.85), "kind": "pres"})
+	schedule.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["t"]) < float(b["t"]))
+
+
+func is_moving() -> bool:
+	return not op_path.is_empty()
+
+
+func path(a: int, b: int) -> Array[int]:
+	var out: Array[int] = []
+	if a == b:
+		return out
+	var prev := {a: -1}
+	var q: Array[int] = [a]
+	while not q.is_empty():
+		var cur: int = q.pop_front()
+		if cur == b:
+			break
+		for n: int in ADJ[cur]:
+			if not prev.has(n):
+				prev[n] = cur
+				q.append(n)
+	var c := b
+	while c != a:
+		out.push_front(c)
+		c = int(prev[c])
+	return out
+
+
+func go_to(room: int) -> void:
+	act_id = ""
+	if op_path.is_empty():
+		op_path = path(op_room, room)
+		op_t = 0.0
+	else:
+		var nxt := op_path[0]
+		var rest := path(nxt, room)
+		op_path.clear()
+		op_path.append(nxt)
+		op_path.append_array(rest)
+
+
+func room_at(local: Vector2) -> int:
+	for i in RECTS.size():
+		if RECTS[i].has_point(local):
+			return i
+	return -1
+
+
+func actions() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if is_moving():
+		return out
+	match op_room:
+		R_RADIO:
+			var lab := "Usiądź do konsoli [E]"
+			var ok := true
+			if not power:
+				lab = "Konsola: brak zasilania"
+				ok = false
+			elif not can_listen:
+				lab = "Dekoder odpoczywa do rana"
+				ok = false
+			out.append({"id": "console", "label": lab, "time": 0.0, "on": ok})
+			if frags >= 3 and not flags.has("drawer"):
+				out.append({"id": "drawer", "label": "Zajrzyj do szuflady", "time": 3.0, "on": true})
+		R_BASE:
+			if not power:
+				out.append({"id": "gen", "label": "Uruchom generator", "time": 3.5, "on": true})
+		R_ROOF:
+			if not antenna_ok:
+				out.append({"id": "ant", "label": "Napraw antenę", "time": 3.5, "on": true})
+			if frags >= 13 and not flags.has("count"):
+				out.append({"id": "count", "label": "Policz anteny", "time": 2.0, "on": true})
+		R_BED:
+			out.append({"id": "sleep", "label": "Połóż się spać (koniec nocy)", "time": 0.0, "on": true})
+			if frags >= 6 and not flags.has("window"):
+				out.append({"id": "window", "label": "Wyjrzyj przez okno", "time": 2.0, "on": true})
+		R_STORE:
+			if night_no >= 2 and not flags.has("shelves"):
+				out.append({"id": "shelves", "label": "Przeszukaj regały", "time": 4.0, "on": true})
+	return out
+
+
+func start_action(id: String) -> void:
+	for a in actions():
+		if String(a["id"]) == id and bool(a["on"]):
+			act_id = id
+			act_total = maxf(float(a["time"]), 0.01)
+			act_left = act_total
+			return
+
+
+func spawn_presence(room: int) -> void:
+	if pres_room >= 0:
+		return
+	if room < 0:
+		var pool: Array[int] = []
+		for r: int in [R_STORE, R_BASE, R_BASE, R_HALL, R_BED]:
+			if r != op_room and (op_path.is_empty() or r != op_path[-1]):
+				pool.append(r)
+		if pool.is_empty():
+			return
+		room = pool.pick_random()
+	pres_room = room
+	pres_t = PRES_STEP
+	thud.emit()
+	message.emit("... hałas gdzieś w stacji ...")
+
+
+func update(delta: float) -> void:
+	night_t += delta
+	flicker += delta
+
+	# ruch operatora albo trwajaca czynnosc
+	if not op_path.is_empty():
+		op_t += delta / MOVE_TIME
+		if op_t >= 1.0:
+			op_t = 0.0
+			op_room = op_path.pop_front()
+			visited[op_room] = true
+	elif act_id != "":
+		act_left -= delta
+		if act_left <= 0.0:
+			var id := act_id
+			act_id = ""
+			_finish(id)
+
+	# zaplanowane zdarzenia nocy
+	while not schedule.is_empty() and night_t >= float(schedule[0]["t"]):
+		var e: Dictionary = schedule.pop_front()
+		_fire(String(e["kind"]))
+
+	# obecnosc
+	if pres_room >= 0:
+		var here := op_path.is_empty() and op_room == pres_room and not at_console
+		if here:
+			if not enc_active:
+				enc_active = true
+				act_id = ""
+				encounter.emit()
+		else:
+			enc_active = false
+			pres_t -= delta
+			if pres_t <= 0.0:
+				pres_t = PRES_STEP
+				var p := path(pres_room, R_RADIO)
+				if not p.is_empty():
+					pres_room = p[0]
+				thud.emit()
+				if pres_room == R_RADIO:
+					var standing := op_path.is_empty() and op_room == R_RADIO and not at_console
+					if not standing:
+						# nikt jej nie zatrzymal: siada do konsoli
+						pres_room = -1
+						penalty.emit()
+	else:
+		enc_active = false
+
+
+func resolve_presence(success: bool) -> void:
+	enc_active = false
+	if success:
+		pres_room = -1
+		return
+	# nieudane spotkanie: przechodzi przez operatora, kradnie 20 minut nocy i idzie dalej
+	night_t += night_len * 20.0 / 480.0
+	var pool: Array[int] = []
+	for r in RECTS.size():
+		if r != op_room and r != R_RADIO and r != R_ROOF:
+			pool.append(r)
+	pres_room = pool.pick_random()
+	pres_t = PRES_STEP
+	thud.emit()
+
+
+func _fire(kind: String) -> void:
+	match kind:
+		"gen":
+			if power:
+				power = false
+				thud.emit()
+				message.emit("Generator zgasł. W stacji ciemno.")
+		"ant":
+			if antenna_ok:
+				antenna_ok = false
+				message.emit("Sygnał siadł. Coś jest nie tak z anteną na dachu.")
+		"pres":
+			spawn_presence(-1)
+
+
+func _finish(id: String) -> void:
+	match id:
+		"gen":
+			power = true
+			message.emit("Generator ruszył.")
+		"ant":
+			antenna_ok = true
+			message.emit("Antena naprawiona. Ktoś poluzował śruby.")
+		_:
+			flags[id] = true
+	action_done.emit(id)
+
+
+# ---------------------------------------------------------------- rysowanie
+
+func _anchor(i: int) -> Vector2:
+	var r := RECTS[i]
+	return Vector2(r.get_center().x, r.end.y - 10.0)
+
+
+func op_pos() -> Vector2:
+	if op_path.is_empty():
+		return _anchor(op_room)
+	return _anchor(op_room).lerp(_anchor(op_path[0]), op_t)
+
+
+func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color, cd: Color) -> void:
+	var blink := sin(flicker * 7.0) > 0.0
+	for i in RECTS.size():
+		var r := Rect2(o + RECTS[i].position * k, RECTS[i].size * k)
+		var seen := visited[i]
+
+		# tlo pomieszczenia
+		if i != R_ROOF:
+			var fill := Color(0.012, 0.012, 0.018)
+			if seen:
+				fill = cd.darkened(0.62) if power else Color(0.022, 0.026, 0.032)
+			c.draw_rect(r, fill)
+		if pres_room == i:
+			var a := 0.16 + 0.08 * sin(flicker * 11.0) + 0.05 * sin(flicker * 3.7)
+			c.draw_rect(r, Color(C_ODD, a))
+		if i != R_ROOF:
+			c.draw_rect(r, cd, false, 1.0 if mini else 2.0)
+		elif not mini:
+			# dach nie ma scian: sama barierka, zeby bylo widac, ze da sie tam wejsc
+			c.draw_rect(r, Color(cd, 0.45), false, 1.0)
+
+		if mini:
+			continue
+
+		# zawartosc
+		if seen:
+			_draw_contents(c, i, r, cm, cd)
+			c.draw_string(font, r.position + Vector2(10, 22), NAMES[i], HORIZONTAL_ALIGNMENT_LEFT, -1, 14, cd)
+		elif i == R_ROOF:
+			c.draw_string(font, r.position + Vector2(10, 22), "DACH  ?", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(cd, 0.8))
+		else:
+			c.draw_string(font, r.position + Vector2(0, r.size.y * 0.5 + 8.0), "?", HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 26, Color(cd, 0.5))
+
+		# sylwetka: widac ja tylko przez chwile
+		# podczas spotkania stoi tuz obok i nie znika
+		if pres_room == i and (enc_active or sin(flicker * 3.1) > 0.55):
+			var sa := (0.45 + 0.15 * sin(flicker * 9.0)) if enc_active else 0.22
+			c.draw_rect(Rect2(r.get_center().x + 46.0, r.end.y - 74.0, 13.0, 66.0), Color(C_ODD, sa))
+			c.draw_circle(Vector2(r.get_center().x + 52.5, r.end.y - 82.0), 7.0, Color(C_ODD, sa))
+
+	# alarmy (widoczne takze na miniaturze)
+	if not power and blink:
+		var b := RECTS[R_BASE]
+		c.draw_rect(Rect2(o + (b.get_center() - Vector2(14, 14)) * k, Vector2(28, 28) * k), C_HOT)
+	if not antenna_ok and blink:
+		var rf := RECTS[R_ROOF]
+		c.draw_rect(Rect2(o + (rf.get_center() - Vector2(14, 0)) * k, Vector2(28, 28) * k), C_HOT)
+
+	# maszt na dachu
+	var roof := RECTS[R_ROOF]
+	var base := o + Vector2(roof.get_center().x, roof.end.y) * k
+	c.draw_line(base, base - Vector2(0, 70) * k, cd, 1.0 if mini else 3.0)
+	if not mini:
+		for j in 3:
+			var y := base.y - 22.0 - j * 18.0
+			c.draw_line(Vector2(base.x - 22.0, y), Vector2(base.x + 22.0, y), cd, 2.0)
+		if flags.has("count"):
+			c.draw_line(Vector2(base.x - 30.0, base.y - 8.0), Vector2(base.x + 30.0, base.y - 8.0), Color(C_ODD, 0.7), 2.0)
+
+	# operator
+	var p := o + op_pos() * k
+	if mini:
+		c.draw_rect(Rect2(p - Vector2(3, 7), Vector2(6, 7)), C_HOT)
+	else:
+		c.draw_rect(Rect2(p - Vector2(6, 30), Vector2(12, 30)), C_HOT)
+		c.draw_circle(p - Vector2(0, 38), 7.0, C_HOT)
+
+
+func _draw_contents(c: CanvasItem, i: int, r: Rect2, cm: Color, cd: Color) -> void:
+	var fl := r.end.y - 8.0
+	match i:
+		R_BED:
+			c.draw_rect(Rect2(r.position.x + 24.0, fl - 22.0, 110.0, 22.0), cd)
+			c.draw_rect(Rect2(r.position.x + 24.0, fl - 34.0, 26.0, 12.0), cd)
+			c.draw_rect(Rect2(r.position.x + 30.0, r.position.y + 34.0, 46.0, 40.0), Color(0.02, 0.03, 0.06))
+			c.draw_rect(Rect2(r.position.x + 30.0, r.position.y + 34.0, 46.0, 40.0), cd, false, 2.0)
+		R_RADIO:
+			c.draw_rect(Rect2(r.end.x - 150.0, fl - 34.0, 120.0, 34.0), cd)
+			c.draw_rect(Rect2(r.end.x - 136.0, fl - 78.0, 70.0, 40.0), cm if power else Color(0.02, 0.03, 0.03))
+			c.draw_rect(Rect2(r.end.x - 136.0, fl - 78.0, 70.0, 40.0), cd, false, 2.0)
+		R_STORE:
+			for j in 3:
+				var y := r.position.y + 50.0 + j * 28.0
+				c.draw_line(Vector2(r.position.x + 24.0, y), Vector2(r.position.x + 150.0, y), cd, 3.0)
+				c.draw_rect(Rect2(r.position.x + 34.0 + j * 30.0, y - 16.0, 22.0, 14.0), cd)
+		R_HALL:
+			var open := pres_room == R_HALL
+			var door := Rect2(r.end.x - 44.0, fl - 84.0, 30.0, 84.0)
+			c.draw_rect(door, Color(C_ODD, 0.25) if open else cd)
+			c.draw_rect(door, cd, false, 2.0)
+		R_BASE:
+			var g := Rect2(r.get_center().x - 60.0, fl - 56.0, 120.0, 56.0)
+			c.draw_rect(g, cd)
+			if power:
+				var ph := int(flicker * 6.0) % 3
+				c.draw_rect(Rect2(g.position.x + 20.0 + ph * 30.0, g.position.y + 20.0, 14.0, 14.0), cm)
