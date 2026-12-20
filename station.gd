@@ -14,8 +14,9 @@ const R_RADIO := 2
 const R_STORE := 3
 const R_HALL := 4
 const R_BASE := 5
+const R_K7 := 6               # rozdzial III: pokoj, ktorego wczesniej nie bylo
 
-const NAMES: Array[String] = ["DACH", "SYPIALNIA", "RADIO", "MAGAZYN", "KORYTARZ", "PIWNICA"]
+const NAMES: Array[String] = ["DACH", "SYPIALNIA", "RADIO", "MAGAZYN", "KORYTARZ", "PIWNICA", "K-7"]
 # wspolrzedne lokalne przekroju (600 x 510)
 const SIZE := Vector2(600, 510)
 const RECTS: Array[Rect2] = [
@@ -24,10 +25,11 @@ const RECTS: Array[Rect2] = [
 	Rect2(300, 90, 300, 140),
 	Rect2(0, 230, 300, 140),
 	Rect2(300, 230, 300, 140),
-	Rect2(100, 370, 400, 140),
+	Rect2(100, 370, 300, 140),
+	Rect2(400, 370, 200, 140),
 ]
 # ktore pomieszczenia sa polaczone (drabina, schody, drzwi)
-const ADJ: Array[Array] = [[2], [2], [0, 1, 4], [4], [2, 3, 5], [4]]
+const ADJ: Array[Array] = [[2], [2], [0, 1, 4], [4], [2, 3, 5], [4, 6], [5]]
 
 # --- Strojenie balansu ---
 
@@ -72,6 +74,12 @@ var ghost_dot := false        # drugi znacznik obok operatora na miniaturze
 var label_room := -1          # podpis pomieszczenia na chwile zmienia tresc
 var label_text := ""
 
+# rozdzial III (ustawia main.gd)
+var k7_open := false          # pokoj K-7 istnieje
+var final_night := false      # ostatnia noc: zmiennik idzie do stacji
+var relief_room := -1         # gdzie stoi zmiennik (-1 = jeszcze go nie ma)
+var relief_door := false      # true = stoi za drzwiami korytarza, jeszcze na zewnatrz
+
 
 func _init() -> void:
 	visited.resize(RECTS.size())
@@ -109,12 +117,14 @@ func start_night(night: int, length: float) -> void:
 			schedule.append({"t": length * 0.3, "kind": "ant"})
 			schedule.append({"t": length * randf_range(0.5, 0.8), "kind": "pres"})
 		_:
-			if randf() < 0.6:
+			if not final_night and randf() < 0.6:
 				schedule.append({"t": length * randf_range(0.2, 0.7), "kind": "gen"})
-			if randf() < 0.5:
+			if not final_night and randf() < 0.5:
 				schedule.append({"t": length * randf_range(0.15, 0.8), "kind": "ant"})
 			@warning_ignore("integer_division")
-			var visits := 1 + frags / 6
+			var visits := mini(1 + frags / 6, 3)
+			if final_night:
+				visits = 0   # ostatnia noc: tylko cisza i zmiennik
 			for i in visits:
 				schedule.append({"t": length * randf_range(0.12, 0.85), "kind": "pres"})
 	schedule.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["t"]) < float(b["t"]))
@@ -160,6 +170,8 @@ func go_to(room: int) -> void:
 
 func room_at(local: Vector2) -> int:
 	for i in RECTS.size():
+		if i == R_K7 and not k7_open:
+			continue
 		if RECTS[i].has_point(local):
 			return i
 	return -1
@@ -173,7 +185,10 @@ func actions() -> Array[Dictionary]:
 		R_RADIO:
 			var lab := "Usiądź do konsoli [E]"
 			var ok := true
-			if not power:
+			if final_night:
+				lab = "Na wszystkich pasmach cisza"
+				ok = false
+			elif not power:
 				lab = "Konsola: brak zasilania"
 				ok = false
 			elif not can_listen:
@@ -182,6 +197,15 @@ func actions() -> Array[Dictionary]:
 			out.append({"id": "console", "label": lab, "time": 0.0, "on": ok})
 			if frags >= 3 and not flags.has("drawer"):
 				out.append({"id": "drawer", "label": "Zajrzyj do szuflady", "time": 3.0, "on": true})
+			if final_night and relief_room >= 0:
+				out.append({"id": "end_light", "label": "Zostaw światło dla zmiennika", "time": 2.0, "on": true})
+		R_K7:
+			var n := int(flags.get("tape_n", 0))
+			if n < 6:
+				var done_today := int(flags.get("tape_night", -1)) == night_no
+				out.append({"id": "tape", "label": ("Na dziś wystarczy taśm" if done_today else "Odsłuchaj taśmę %d" % (n + 1)), "time": 4.0, "on": not done_today})
+			else:
+				out.append({"id": "none", "label": "Wszystkie taśmy odsłuchane", "time": 0.0, "on": false})
 		R_BASE:
 			if not power:
 				out.append({"id": "gen", "label": "Uruchom generator", "time": 3.5, "on": true})
@@ -190,6 +214,8 @@ func actions() -> Array[Dictionary]:
 				out.append({"id": "ant", "label": "Napraw antenę", "time": 3.5, "on": true})
 			if frags >= 13 and not flags.has("count"):
 				out.append({"id": "count", "label": "Policz anteny", "time": 2.0, "on": true})
+			if final_night and relief_room >= 0:
+				out.append({"id": "end_destroy", "label": "Zniszcz nadajnik", "time": 4.0, "on": true})
 		R_BED:
 			out.append({"id": "sleep", "label": "Połóż się spać (koniec nocy)", "time": 0.0, "on": true})
 			if frags >= 6 and not flags.has("window"):
@@ -214,7 +240,10 @@ func spawn_presence(room: int) -> void:
 		return
 	if room < 0:
 		var pool: Array[int] = []
-		for r: int in [R_STORE, R_BASE, R_BASE, R_HALL, R_BED]:
+		var rooms: Array[int] = [R_STORE, R_BASE, R_BASE, R_HALL, R_BED]
+		if k7_open:
+			rooms.append_array([R_K7, R_K7])
+		for r: int in rooms:
 			if r != op_room and (op_path.is_empty() or r != op_path[-1]):
 				pool.append(r)
 		if pool.is_empty():
@@ -285,7 +314,7 @@ func resolve_presence(success: bool) -> void:
 	night_t += night_len * 20.0 / 480.0
 	var pool: Array[int] = []
 	for r in RECTS.size():
-		if r != op_room and r != R_RADIO and r != R_ROOF:
+		if r != op_room and r != R_RADIO and r != R_ROOF and (r != R_K7 or k7_open):
 			pool.append(r)
 	pres_room = pool.pick_random()
 	pres_t = pres_step
@@ -344,6 +373,8 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 	var ct := cd.lerp(cm, 0.5)   # kolor podpisow: jasniejszy niz ramki
 	var blink := sin(flicker * 7.0) > 0.0
 	for i in RECTS.size():
+		if i == R_K7 and not k7_open:
+			continue
 		var r := Rect2(o + RECTS[i].position * k, RECTS[i].size * k)
 		var seen := visited[i]
 
@@ -416,6 +447,22 @@ func draw(c: CanvasItem, o: Vector2, k: float, mini: bool, font: Font, cm: Color
 		if flags.has("count"):
 			c.draw_line(Vector2(base.x - 30.0, base.y - 8.0), Vector2(base.x + 30.0, base.y - 8.0), Color(C_ODD, 0.7), 2.0)
 
+	# zmiennik: bialy, idzie od drzwi korytarza
+	if relief_room >= 0:
+		var hr := RECTS[R_HALL]
+		var rp := _anchor(relief_room)
+		if relief_door:
+			rp = Vector2(hr.end.x - 29.0, hr.end.y - 10.0)
+		var q := o + rp * k
+		var wc := Color(0.92, 0.94, 1.0, 0.55 if relief_door else 0.9)
+		if mini:
+			c.draw_rect(Rect2(q - Vector2(3, 7), Vector2(6, 7)), wc)
+		else:
+			c.draw_rect(Rect2(q - Vector2(6, 32), Vector2(12, 20)), wc)
+			c.draw_circle(q - Vector2(0, 40), 7.0, wc)
+			c.draw_rect(Rect2(q + Vector2(-6, -12), Vector2(5, 12)), wc)
+			c.draw_rect(Rect2(q + Vector2(1, -12), Vector2(5, 12)), wc)
+
 	# operator
 	var p := o + op_pos() * k
 	if mini:
@@ -455,6 +502,16 @@ func _draw_contents(c: CanvasItem, i: int, r: Rect2, cm: Color, cd: Color) -> vo
 			var door := Rect2(r.end.x - 44.0, fl - 84.0, 30.0, 84.0)
 			c.draw_rect(door, Color(C_ODD, 0.25) if open else cd)
 			c.draw_rect(door, cd, false, 2.0)
+		R_K7:
+			# stara konsola i szpule tasm (kreca sie, gdy odsluchujesz)
+			c.draw_rect(Rect2(r.position.x + 16.0, fl - 30.0, 96.0, 30.0), cd)
+			c.draw_rect(Rect2(r.position.x + 26.0, fl - 66.0, 56.0, 32.0), Color(0.05, 0.04, 0.07))
+			c.draw_rect(Rect2(r.position.x + 26.0, fl - 66.0, 56.0, 32.0), cd, false, 2.0)
+			var spin := flicker * (3.0 if act_id == "tape" else 0.0)
+			for j in 2:
+				var cc := Vector2(r.position.x + 150.0, r.position.y + 48.0 + j * 40.0)
+				c.draw_arc(cc, 14.0, 0.0, TAU, 20, cd, 2.0)
+				c.draw_line(cc, cc + Vector2(cos(spin + j), sin(spin + j)) * 12.0, cd, 2.0)
 		R_BASE:
 			var g := Rect2(r.get_center().x - 60.0, fl - 56.0, 120.0, 56.0)
 			c.draw_rect(g, cd)
