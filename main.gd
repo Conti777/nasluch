@@ -1,9 +1,9 @@
 extends Control
-## NASLUCH - prototyp 0.13 (rozdzial III: martwe pasmo, K-7, Zamiana, zakonczenia)
+## NASLUCH - prototyp 0.14 (przechwycone wiadomosci od 6 nadawcow, Dziennik operatora)
 ## Nowe: wygodniejsze strojenie (przyspieszenie klawiszy, AFC, skaner),
 ## pasmo glebokie z nowymi typami sygnalow, kolejne automaty, fragmenty 9-16.
 
-enum State { TITLE, SHIFT, STATION, NIGHT, ENDING }   # SHIFT = przy konsoli, STATION = dzien (zakupy), NIGHT = przekroj stacji
+enum State { TITLE, SHIFT, STATION, NIGHT, ENDING, LOG }   # SHIFT = przy konsoli, STATION = dzien (zakupy), NIGHT = przekroj stacji
 const Station := preload("res://station.gd")
 const NIGHT_SLACK := 50.0         # o ile noc jest dluzsza niz czas nasluchu (s)
 const ST_POS := Vector2(340, 100) # polozenie przekroju na ekranie nocy
@@ -210,6 +210,71 @@ const FRAGMENTS: Array[String] = [
 	"Słyszymy go na drodze. Zdecyduj, zanim zapuka.",
 ]
 
+# przechwycone wiadomosci: nadawcy i ich historie. "band" = od ktorego pasma moze przyjsc wiadomosc,
+# kolejna wiadomosc nadawcy pojawia sie najwczesniej "gap" nocy po poprzedniej (liczac od "start")
+const SENDERS: Array[Dictionary] = [
+	{"id": "mewa", "name": "Kuter Mewa", "start": 2, "gap": 2, "msgs": [
+		[0, "Tu Mewa, Mewa. Sieci puste trzeci dzień. Wracamy jutro."],
+		[0, "Tu Mewa. Nie wróciliśmy. Mgła taka, że nie widać dziobu."],
+		[0, "Widzimy światło na wodzie, na północ od nas. Tam nie ma latarni."],
+		[0, "Światło jest bliżej. Bosman mówi, że słyszy w nim radio."],
+		[0, "Płyniemy do światła. Jeśli ktoś to słyszy, powiedzcie żonie Antka, że..."],
+		[1, "Tu Mewa. Jest ciepło. Nie szukajcie nas."]],
+		"voice": ["mewa_tu", "_", "mewa_sieci", "__", "mewa_swiatlo", "__"]},
+	{"id": "boja", "name": "Boja meteo nr 4", "start": 3, "gap": 3, "msgs": [
+		[0, "BOJA 4. Wiatr 12 węzłów. Fala 1,5 m. Woda 6 stopni."],
+		[0, "BOJA 4. Wiatr 0 węzłów. Fala 0 m. Woda 6 stopni. Brak ruchu powierzchni."],
+		[0, "BOJA 4. Głębokość czujnika: 40 m. Czujnik zamontowany na powierzchni."],
+		[1, "BOJA 4. Głębokość czujnika: 400 m. Woda minus 2 stopnie. Stukanie w kadłub."],
+		[1, "BOJA 4. BOJA 4. BOJA 4. BOJA 5. BOJA 6. BOJA 7."]],
+		"voice": ["boja_cztery", "_", "boja_wiatr", "1", "2", "_", "boja_woda", "6", "boja_stopni", "__"]},
+	{"id": "heniek", "name": "Krótkofalowiec SP9", "start": 4, "gap": 3, "msgs": [
+		[0, "SP9, Heniek z miasta. Słyszę stację numeryczną na nieużywanej częstotliwości. Ktoś jeszcze?"],
+		[0, "Nagrałem ją. Czyta cyfry, ale głos jest jakiś znajomy."],
+		[1, "Sprawdziłem w urzędzie. Stacja K-7 jest wyłączona od jedenastu lat. Kto tam siedzi?"],
+		[1, "Pojadę tam w weekend. Mapa pokazuje jedną drogę i jeden budynek."],
+		[2, "Stoję przed stacją. W oknie pali się światło. Nikt nie otwiera."]],
+		"voice": ["heniek_halo", "_", "heniek_sp9", "__", "heniek_slysze", "__"]},
+	{"id": "latarnik", "name": "Latarnia Ostra", "start": 8, "gap": 2, "msgs": [
+		[1, "Latarnia Ostra. Światło sprawne. Statków brak od tygodnia."],
+		[1, "Latarnia Ostra. Ktoś puka w drzwi od strony morza. Od strony morza są tylko skały."],
+		[1, "Zgasiłem światło. Pukanie ustało. Statki nie przypływają, ale coś innego tak."],
+		[1, "Latarnia Ostra. Zapaliłem znowu. Przepraszam. Musiałem coś zobaczyć."]],
+		"voice": ["latarnik_ostra", "_", "latarnik_puka", "__"]},
+	{"id": "okret", "name": "Okręt 31", "start": 10, "gap": 2, "msgs": [
+		[1, "Okręt 31 do bazy. Głębokość dwieście. Słyszymy sygnał z dna, rytm równy jak serce."],
+		[1, "Okręt 31. Sygnał wywołuje nas po nazwisku. Wszystkich po kolei."],
+		[1, "Okręt 31. Kapitan kazał odpowiedzieć. Nadajnik grzeje się sam."],
+		[1, "Tu okręt trzydzieści jeden. Nie, tu K-7. Nie, tu..."]],
+		"voice": ["okret_baza", "_", "okret_sygnal", "__", "okret_nazwisko", "__"]},
+	{"id": "lista", "name": "Lista zmian", "start": 1, "gap": 1, "msgs": [
+		[2, "Zmiana pierwsza: Wolski. Zostawił światło."],
+		[2, "Zmiana siódma: Mateja. Zostawił światło."],
+		[2, "Zmiana jedenasta: nazwisko zamazane od środka taśmy."],
+		[2, "Zmiana dwunasta: ty."],
+		[2, "Zmiana trzynasta: Sobczak, krótkofalowiec z miasta. Przyjedzie w weekend."]],
+		"voice": ["stacja_zmiana", "1", "_", "stacja_zmiana", "7", "__"]},
+]
+
+# nowe nagrania glosu (audio/glos/nowe_klipy): podpinaja sie same, gdy sa w projekcie
+const VOICE_EXTRA_DIR := "res://audio/glos/nowe_klipy/"
+const VOICE_EXTRA: Array[String] = [
+	"stacja_tu", "stacja_odbior", "stacja_potwierdzam", "stacja_brak", "stacja_nastepna", "stacja_zmiana",
+	"mewa_tu", "mewa_sieci", "mewa_swiatlo", "mewa_plyniemy", "mewa_cieplo",
+	"boja_cztery", "boja_wiatr", "boja_fala", "boja_woda", "boja_glebokosc", "boja_stopni", "boja_metrow",
+	"heniek_halo", "heniek_sp9", "heniek_slysze", "heniek_jade",
+	"latarnik_ostra", "latarnik_puka", "latarnik_zgasilem", "latarnik_przepraszam",
+	"okret_baza", "okret_sygnal", "okret_nazwisko", "okret_k7",
+	"obecnosc_blisko", "obecnosc_niesam", "obecnosc_dziekujemy", "obecnosc_swiatlo", "obecnosc_slyszymy",
+]
+
+const STATION_NOTES := {
+	"drawer": "Zeszyt poprzedniego operatora. Częstotliwości, daty i twoje imię na marginesie.",
+	"shelves": "Taśmy z nasłuchu w magazynie. Ostatnia jest opisana jutrzejszą datą.",
+	"window": "Za oknem ciemno. W szybie odbija się pokój. I ktoś, kto stoi za tobą.",
+	"count": "Trzy anteny zamontowałeś sam. Na maszcie są cztery.",
+}
+
 # taśmy w K-7: jedna na noc
 const TAPES: Array[String] = [
 	"Taśma 1. Operator czyta numery stacji K-7. Głos spokojny. Za spokojny.",
@@ -271,6 +336,7 @@ class Sig:
 	var rare := false
 	var anomaly := false
 	var hopper := false
+	var sender := ""         # przechwycona wiadomosc: id nadawcy
 	var bait := false         # martwe pasmo: widac na ekranie, ale to nie jest sygnal
 	var next_freq := 0.5      # dokad skoczy (widoczne z Namiernikiem)
 	# glos
@@ -449,6 +515,15 @@ var end_sig: Sig
 var day_note := ""
 var loc_t := 0.0
 var loc_marks: Array = []     # [czestotliwosc, zycie]
+# dziennik i wiadomosci
+var night_msgs: Array[String] = []
+var log_tab := 0
+var log_scroll := 0.0
+var log_total_h := 0.0
+var log_from: State = State.STATION
+var btn_log: Button
+var btn_back: Button
+var btn_tabs: Array[Button] = []
 var btn_page: Button
 
 
@@ -511,6 +586,16 @@ func _ready() -> void:
 	btn_band.pressed.connect(_on_band_pressed)
 	btn_page = _make_button(Vector2(840, 600), Vector2(350, 36), 15)
 	btn_page.pressed.connect(_on_page_pressed)
+	btn_log = _make_button(Vector2(990, 24), Vector2(200, 38), 16)
+	btn_log.pressed.connect(_open_log)
+	btn_back = _make_button(Vector2(990, 96), Vector2(200, 38), 16)
+	btn_back.text = "Wróć  [Esc]"
+	btn_back.pressed.connect(_close_log)
+	for i in 3:
+		var tb := _make_button(Vector2(90 + i * 250, 96), Vector2(230, 38), 16)
+		tb.text = ["Fragmenty", "Wiadomości", "Taśmy i notatki"][i]
+		tb.pressed.connect(_set_log_tab.bind(i))
+		btn_tabs.append(tb)
 	for i in UPS.size():
 		@warning_ignore("integer_division")
 		var slot := i % SHOP_PAGE_SIZE
@@ -639,7 +724,7 @@ func _setup_music() -> void:
 
 
 func _music_want() -> String:
-	if state == State.TITLE or state == State.STATION:
+	if state == State.TITLE or state == State.STATION or state == State.LOG:
 		return "tytul"
 	return ["r1", "r2", "r3"][clampi(band, 0, 2)]
 
@@ -868,6 +953,12 @@ func _set_state(s: State) -> void:
 		@warning_ignore("integer_division")
 		btn_up[i].visible = s == State.STATION and (i / SHOP_PAGE_SIZE) == shop_page
 	btn_page.visible = s == State.STATION and levels[U_DEEP] > 0
+	btn_log.visible = s == State.STATION or (s == State.TITLE and shift_no > 0)
+	btn_log.text = "DZIENNIK" + (("  (+%d)" % night_msgs.size()) if (s == State.STATION and not night_msgs.is_empty()) else "")
+	btn_back.visible = s == State.LOG
+	for i in btn_tabs.size():
+		btn_tabs[i].visible = s == State.LOG
+		btn_tabs[i].text = ("> " if i == log_tab else "") + ["Fragmenty", "Wiadomości", "Taśmy i notatki"][i]
 	btn_page.text = "Sprzęt: %s  (zmień)" % ("ROZDZIAŁ II-III" if shop_page == 1 else "ROZDZIAŁ I")
 	pm = _pal_main()
 	pd = _pal_dim()
@@ -936,6 +1027,7 @@ func _start_shift() -> void:
 	day_note = ""
 	loc_t = 0.0
 	loc_marks.clear()
+	night_msgs.clear()
 	if final_night:
 		event_at = -1.0
 		anomaly_at = -1.0
@@ -1096,6 +1188,7 @@ func _spawn() -> void:
 	var rare_chance := 0.35 if levels[U_NIGHT] > 0 else 0.15
 	if band == 2:
 		_spawn_dead(s, rare_chance)
+		_maybe_sender(s)
 		signals.append(s)
 		return
 	var roll := randf()
@@ -1136,6 +1229,7 @@ func _spawn() -> void:
 		s.tone = randf_range(500.0, 850.0)
 		s.unit = randf_range(0.06, 0.10)
 	_make_pattern(s, 0.55)
+	_maybe_sender(s)
 	signals.append(s)
 
 
@@ -1192,6 +1286,72 @@ func _bait_sprung(s: Sig) -> void:
 	st.spawn_presence(Station.R_HALL)
 	_hint("bait", "To była przynęta. Na martwym paśmie ufaj uszom, nie ekranowi.")
 	_plog("przyneta zdekodowana")
+
+
+func _sender_next(sd: Dictionary) -> int:
+	# indeks kolejnej wiadomosci nadawcy, jesli moze przyjsc dzis na tym pasmie; inaczej -1
+	var n := int(st.flags.get("inbox_" + String(sd["id"]), 0))
+	var msgs: Array = sd["msgs"]
+	if n >= msgs.size():
+		return -1
+	if shift_no < int(sd["start"]):
+		return -1
+	# odstep liczony od nocy, w ktorej przyszla poprzednia wiadomosc
+	if n > 0 and shift_no < int(st.flags.get("inboxn_" + String(sd["id"]), 0)) + int(sd["gap"]):
+		return -1
+	if band < int(msgs[n][0]):
+		return -1
+	return n
+
+
+func _maybe_sender(s: Sig) -> void:
+	if not s.rare or randf() > 0.6:
+		return
+	var pool: Array[Dictionary] = []
+	for sd in SENDERS:
+		if _sender_next(sd) < 0:
+			continue
+		var busy := false
+		for o in signals:
+			if o.sender == String(sd["id"]):
+				busy = true
+		if not busy:
+			pool.append(sd)
+	if pool.is_empty():
+		return
+	var sd: Dictionary = pool.pick_random()
+	s.sender = String(sd["id"])
+	s.label = String(sd["name"])
+	s.digits = ""
+	# glos nadawcy, jesli jego nagrania sa w projekcie; inaczej zwykly ton
+	var seq: Array[String] = []
+	var spoken := 0
+	for k in sd["voice"]:
+		var key := String(k)
+		if key == "_" or key == "__" or voice.has(key):
+			seq.append(key)
+			if voice.has(key):
+				spoken += 1
+	s.vseq = seq if spoken > 0 else ([] as Array[String])
+	s.v_idx = 0
+	s.v_rate = 1.0
+
+
+func _deliver(id: String) -> String:
+	for sd in SENDERS:
+		if String(sd["id"]) != id:
+			continue
+		var n := int(st.flags.get("inbox_" + id, 0))
+		var msgs: Array = sd["msgs"]
+		if n >= msgs.size():
+			return ""
+		st.flags["inbox_" + id] = n + 1
+		st.flags["inboxn_" + id] = shift_no
+		var txt := String(msgs[n][1])
+		night_msgs.append("%s: %s" % [sd["name"], txt])
+		_plog("wiadomosc: %s %d/%d" % [id, n + 1, msgs.size()])
+		return txt
+	return ""
 
 
 func _plan_hop(s: Sig) -> void:
@@ -1391,7 +1551,12 @@ func _decoded(s: Sig, by_auto: bool) -> void:
 		_log("%s  >>> FRAGMENT TRANSMISJI ODEBRANY <<<  +%d" % [_mhz(s.freq), gain])
 		_blip(220.0, 0.6)
 	else:
-		_log("%s  %s%s%s  +%d" % [_mhz(s.freq), "[auto] " if by_auto else "", s.label, ("  [" + s.digits + "]") if s.digits != "" else "", gain])
+		var said := _deliver(s.sender) if s.sender != "" else ""
+		if said != "":
+			var short := said if said.length() <= 70 else said.substr(0, 68) + "..."
+			_log("%s  %s: \"%s\"  +%d" % [_mhz(s.freq), s.label, short, gain])
+		else:
+			_log("%s  %s%s%s  +%d" % [_mhz(s.freq), "[auto] " if by_auto else "", s.label, ("  [" + s.digits + "]") if s.digits != "" else "", gain])
 		if not by_auto:
 			_blip(660.0 + 40.0 * mini(combo, 10), 0.12)
 
@@ -2147,6 +2312,17 @@ func _input(event: InputEvent) -> void:
 	if mk != null and mk.pressed and not mk.echo and mk.physical_keycode == KEY_M and state != State.SHIFT and state != State.NIGHT:
 		_toggle_music_source()
 		return
+	if state == State.LOG:
+		var lb := event as InputEventMouseButton
+		if lb != null and lb.pressed:
+			if lb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+				log_scroll = clampf(log_scroll + 40.0, 0.0, maxf(log_total_h - 530.0, 0.0))
+			elif lb.button_index == MOUSE_BUTTON_WHEEL_UP:
+				log_scroll = maxf(log_scroll - 40.0, 0.0)
+		var lk := event as InputEventKey
+		if lk != null and lk.pressed and not lk.echo and lk.physical_keycode == KEY_ESCAPE:
+			_close_log()
+		return
 	if state == State.NIGHT:
 		_night_input(event)
 		return
@@ -2210,6 +2386,19 @@ func _load_voice() -> void:
 			out[i] = d.decode_s16(i * 2) / 32768.0
 		voice[key] = out
 	voice_ok = voice.size() == VOICE_FILES.size()
+	for key in VOICE_EXTRA:
+		var path2: String = VOICE_EXTRA_DIR + key + ".wav"
+		if not ResourceLoader.exists(path2):
+			continue
+		var w2 := load(path2) as AudioStreamWAV
+		if w2 == null or w2.format != AudioStreamWAV.FORMAT_16_BITS or w2.stereo:
+			continue
+		var d2 := w2.data
+		var out2 := PackedFloat32Array()
+		out2.resize(d2.size() / 2)
+		for i in out2.size():
+			out2[i] = d2.decode_s16(i * 2) / 32768.0
+		voice[key] = out2
 	if not voice.is_empty() and not voice_ok:
 		push_warning("Glos: wczytano %d z %d nagran, stacja numeryczna zostaje przy tonach" % [voice.size(), VOICE_FILES.size()])
 
@@ -2464,6 +2653,8 @@ func _draw() -> void:
 			_draw_night()
 		State.ENDING:
 			_draw_ending()
+		State.LOG:
+			_draw_log()
 	_draw_hint()
 	if mus_note_t > 0.0:
 		_text(Vector2(0, 30), mus_note, 16, Color(C_HOT, minf(mus_note_t, 1.0)), HORIZONTAL_ALIGNMENT_RIGHT, SCREEN.x - 30.0)
@@ -2478,7 +2669,7 @@ func _draw() -> void:
 
 func _draw_title() -> void:
 	_text(Vector2(0, 250), "NASŁUCH", 96, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	_text(Vector2(0, 310), "prototyp 0.13", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 310), "prototyp 0.14", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 400), "Nocna zmiana na odludnej stacji nasłuchowej.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 436), "Słuchaj uważnie.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	if st.flags.has("ended"):
@@ -2723,6 +2914,8 @@ func _draw_station() -> void:
 	_text(Vector2(0, 172), "DO WYDANIA: %d" % total_data, 32, C_HOT, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	if day_note != "":
 		_text(Vector2(90, 600), day_note, 17, C_ODD)
+	if just_finished and not night_msgs.is_empty():
+		_text(Vector2(0, 274), "Przechwycone wiadomości tej nocy: %d. Przeczytasz je w Dzienniku." % night_msgs.size(), 15, C_HOT, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 
 	var total := FRAGMENTS.size() if levels[U_TX] > 0 else DEEP_FRAGS
 	if new_fragment != "":
@@ -2742,6 +2935,96 @@ func _draw_station() -> void:
 		_text(Vector2(0, 244), "\"%s\"" % fragments_got[-1], 20, Color(C_ODD, 0.6), HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	elif shift_no >= ANOMALY_FROM_SHIFT:
 		_text(Vector2(0, 232), "Na paśmie pojawia się coś, czego nie ma w spisie stacji.", 18, pd, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+
+
+func _open_log() -> void:
+	log_from = state
+	log_scroll = 0.0
+	_set_state(State.LOG)
+
+
+func _close_log() -> void:
+	_set_state(log_from)
+
+
+func _set_log_tab(i: int) -> void:
+	log_tab = i
+	log_scroll = 0.0
+	_set_state(State.LOG)
+
+
+func _log_entries() -> Array:
+	# [tekst, kolor, rozmiar, odstep po]
+	var out: Array = []
+	var dimc := pd.lerp(pm, 0.45)
+	match log_tab:
+		0:
+			var cap := FRAGMENTS.size() if levels[U_TX] > 0 else (DEEP_FRAGS if levels[U_DEEP] > 0 else SHALLOW_FRAGS)
+			out.append(["Fragmenty transmisji: %d z %d" % [mini(fragments_got.size(), cap), cap], pm, 20, 14.0])
+			for i in cap:
+				if i < fragments_got.size():
+					out.append(["%2d.  %s" % [i + 1, fragments_got[i]], C_ODD, 17, 8.0])
+				else:
+					out.append(["%2d.  · · ·" % (i + 1), dimc, 17, 8.0])
+		1:
+			var silent := 0
+			for sd in SENDERS:
+				var n := int(st.flags.get("inbox_" + String(sd["id"]), 0))
+				var msgs: Array = sd["msgs"]
+				if n == 0:
+					silent += 1
+					continue
+				out.append(["%s   (%d z %d)" % [sd["name"], n, msgs.size()], pm, 20, 8.0])
+				for i in n:
+					out.append(["\"%s\"" % msgs[i][1], C_HOT.lerp(pm, 0.35), 17, 6.0])
+				if n < msgs.size():
+					out.append(["· · ·", dimc, 17, 6.0])
+				out[-1][3] = 22.0
+			if silent > 0:
+				out.append(["Nadawcy, od których nic jeszcze nie przechwyciłeś: %d. Słuchaj rzadkich sygnałów." % silent, dimc, 17, 8.0])
+			if out.is_empty():
+				out.append(["Na razie nic. Wiadomości przychodzą na rzadkich sygnałach.", dimc, 17, 8.0])
+		2:
+			var notes := 0
+			for key in STATION_NOTES:
+				if st.flags.has(key):
+					notes += 1
+			out.append(["Notatki ze stacji", pm, 20, 8.0])
+			for key in STATION_NOTES:
+				out.append([String(STATION_NOTES[key]) if st.flags.has(key) else "· · ·", dimc if not st.flags.has(key) else pm.lerp(C_ODD, 0.3), 17, 6.0])
+			out[-1][3] = 22.0
+			if st.flags.has("k7_open"):
+				var tn := int(st.flags.get("tape_n", 0))
+				out.append(["Taśmy z K-7   (%d z %d)" % [tn, TAPES.size()], pm, 20, 8.0])
+				for i in TAPES.size():
+					out.append([TAPES[i] if i < tn else "· · ·", C_ODD if i < tn else dimc, 17, 6.0])
+				out[-1][3] = 22.0
+			var wn := mini(int(st.flags.get("whispers", 0)), WHISPERS.size())
+			out.append(["Szepty   (%d z %d)" % [wn, WHISPERS.size()], pm, 20, 8.0])
+			for i in WHISPERS.size():
+				out.append(["\"%s\"" % WHISPERS[i] if i < wn else "· · ·", C_ODD if i < wn else dimc, 17, 6.0])
+	return out
+
+
+func _draw_log() -> void:
+	_text(Vector2(90, 70), "DZIENNIK OPERATORA", 40, pm)
+	var area := Rect2(90, 156, 1100, 530)
+	draw_rect(area.grow(10.0), pd, false, 1.0)
+	var y := area.position.y - log_scroll
+	var total := 0.0
+	for e in _log_entries():
+		var size_px := int(int(e[2]) * font_k)
+		var h := font.get_multiline_string_size(String(e[0]), HORIZONTAL_ALIGNMENT_LEFT, area.size.x, size_px).y
+		if y >= area.position.y - 1.0 and y + h <= area.end.y + 1.0:
+			draw_multiline_string(font, Vector2(area.position.x, y + size_px * 0.8), String(e[0]), HORIZONTAL_ALIGNMENT_LEFT, area.size.x, size_px, -1, e[1])
+		y += h + float(e[3])
+		total += h + float(e[3])
+	log_total_h = total
+	if total > area.size.y:
+		var frac := clampf(log_scroll / (total - area.size.y), 0.0, 1.0)
+		var bar_h := area.size.y * area.size.y / total
+		draw_rect(Rect2(area.end.x + 4.0, area.position.y + (area.size.y - bar_h) * frac, 4.0, bar_h), pd)
+		_text(Vector2(0, 708), "kółko myszy: przewijanie", 13, pd, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 
 
 func _ending_total() -> float:
