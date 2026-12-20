@@ -30,11 +30,13 @@ const RECTS: Array[Rect2] = [
 const ADJ: Array[Array] = [[2], [2], [0, 1, 4], [4], [2, 3, 5], [4]]
 
 # --- Strojenie balansu ---
-const MOVE_TIME := 1.3         # sekundy na przejscie do sasiedniego pomieszczenia
-const PRES_STEP := 13.0        # co ile sekund obecnosc przesuwa sie o jedno pomieszczenie
 
 const C_HOT := Color(1.0, 0.75, 0.25)
 const C_ODD := Color(0.75, 0.55, 1.0)
+
+# ustawiane przez main.gd na poczatku nocy (zaleza od ulepszen)
+var move_time := 1.3          # sekundy na przejscie do sasiedniego pomieszczenia
+var pres_step := 13.0         # co ile sekund obecnosc przesuwa sie o jedno pomieszczenie
 
 # stan trwaly (zapisywany przez main.gd)
 var flags: Dictionary = {}
@@ -219,7 +221,7 @@ func spawn_presence(room: int) -> void:
 			return
 		room = pool.pick_random()
 	pres_room = room
-	pres_t = PRES_STEP
+	pres_t = pres_step
 	thud.emit()
 	message.emit("... hałas gdzieś w stacji ...")
 
@@ -230,7 +232,7 @@ func update(delta: float) -> void:
 
 	# ruch operatora albo trwajaca czynnosc
 	if not op_path.is_empty():
-		op_t += delta / MOVE_TIME
+		op_t += delta / move_time
 		if op_t >= 1.0:
 			op_t = 0.0
 			op_room = op_path.pop_front()
@@ -259,7 +261,7 @@ func update(delta: float) -> void:
 			enc_active = false
 			pres_t -= delta
 			if pres_t <= 0.0:
-				pres_t = PRES_STEP
+				pres_t = pres_step
 				var p := path(pres_room, R_RADIO)
 				if not p.is_empty():
 					pres_room = p[0]
@@ -286,7 +288,7 @@ func resolve_presence(success: bool) -> void:
 		if r != op_room and r != R_RADIO and r != R_ROOF:
 			pool.append(r)
 	pres_room = pool.pick_random()
-	pres_t = PRES_STEP
+	pres_t = pres_step
 	thud.emit()
 
 

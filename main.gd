@@ -1,5 +1,5 @@
 extends Control
-## NASLUCH - prototyp 0.7 (samouczek, podpowiedzi, dziennik testow, straszaki: interfejs klamie)
+## NASLUCH - prototyp 0.9 (glos: stacja numeryczna, anomalia i spotkania mowia nagranym glosem przez filtr radiowy)
 ## Nowe: wygodniejsze strojenie (przyspieszenie klawiszy, AFC, skaner),
 ## pasmo glebokie z nowymi typami sygnalow, kolejne automaty, fragmenty 9-16.
 
@@ -40,6 +40,12 @@ const ENC_BASE_SPEED := 0.4       # jak szybko plywa sygnal obecnosci
 const ENC_SPEED_PER_FRAG := 0.028 # ...i o ile przyspiesza z kazdym fragmentem
 const ENC_MAX_SPEED := 0.9
 const ENC_HOLD_SLOW := 0.6        # zlapany sygnal zwalnia: czuc, ze go trzymasz
+const ENC2_CHASE := 0.3           # spotkanie "Cisza": predkosc, z jaka sygnal goni wskaznik
+const ENC2_CHASE_PER_FRAG := 0.012
+const ENC2_LUNGE := 1.6           # predkosc skoku
+const ENC2_LUNGE_TIME := 0.35     # ile trwa skok
+const ENC2_WARN := 0.45           # ile wczesniej sygnal ostrzega (robi sie zolty)
+const ENC2_CAUGHT := 1.2          # ile sekund namierzenia konczy sie przegrana
 const ENC_PANEL := Rect2(340, 640, 600, 50)
 const SHALLOW_FRAGS := 8          # fragmenty 1-8: pasmo krotkie, 9-16: glebokie
 
@@ -55,6 +61,31 @@ const U_AFC := 8
 const U_SCAN := 9
 const U_AUTO2 := 10
 const U_DEEP := 11
+# rozdzial II (druga strona sklepu, wymaga pasma glebokiego)
+const U_HYDRO := 12
+const U_TRACK := 13
+const U_SHIELD := 14
+const U_LOCKS := 15
+const U_LIGHTS := 16
+const U_TX := 17
+const SHOP_PAGE_SIZE := 12
+
+# --- glos: krotkie nagrania sklejane w komunikaty i przepuszczane przez filtr radiowy
+const VOICE_DIR := "res://audio/glos/klipy/"
+const VOICE_FILES := {
+	"0": "01_zero", "1": "02_jeden", "2": "03_dwa", "3": "04_trzy", "4": "05_cztery",
+	"5": "06_piec", "6": "07_szesc", "7": "08_siedem", "8": "09_osiem", "9": "10_dziewiec",
+	"uwaga": "11_uwaga", "powtarzam": "12_powtarzam", "koniec": "13_koniec", "grupa": "14_grupa",
+	"k7": "15_k_siedem", "operator": "16_operator", "nie_odpowiadaj": "17_nie_odpowiadaj", "sluchamy": "18_sluchamy",
+}
+const VOICE_WORD_GAP := 0.14      # przerwa miedzy slowami (s)
+const VOICE_PAUSE := 0.45         # "_" w komunikacie
+const VOICE_LONG := 1.6           # "__" w komunikacie
+const VOICE_GAIN := 1.25          # glosnosc glosu wzgledem tonow
+const RADIO_HP := 380.0           # filtr radiowy: obciecie basow (Hz)
+const RADIO_LP_TUNED := 3000.0    # ...i gory, gdy dostrojone
+const RADIO_LP_OFF := 750.0       # ...gdy rozstrojone: glos zduszony
+const RADIO_DRIVE := 2.4          # przesterowanie
 
 # "shift": po ktorej zmianie sie odblokowuje, "frag": ile fragmentow trzeba miec
 const UPS: Array[Dictionary] = [
@@ -70,6 +101,13 @@ const UPS: Array[Dictionary] = [
 	{"name": "Skaner [Spacja]", "desc": "skok do najbliższego sygnału", "base": 600, "growth": 2.2, "max": 3, "shift": 9, "frag": 0},
 	{"name": "Kolejny automat", "desc": "dodatkowy automat", "base": 2500, "growth": 3.0, "max": 2, "shift": 11, "frag": 0},
 	{"name": "Pasmo głębokie", "desc": "nowe sygnały, dane x2", "base": 3000, "growth": 1.0, "max": 1, "shift": 0, "frag": 8},
+	# "req": indeks ulepszenia, ktore trzeba miec
+	{"name": "Hydrofon", "desc": "impuls trwa 3 s dłużej", "base": 8000, "growth": 2.2, "max": 3, "shift": 0, "frag": 0, "req": 11},
+	{"name": "Namiernik skoków", "desc": "widać, dokąd skoczy przekaz", "base": 15000, "growth": 1.0, "max": 1, "shift": 0, "frag": 0, "req": 11},
+	{"name": "Ekranowanie konsoli", "desc": "obecność niszczy mniej danych", "base": 12000, "growth": 2.5, "max": 2, "shift": 0, "frag": 0, "req": 11},
+	{"name": "Zamki w drzwiach", "desc": "obecność idzie wolniej", "base": 10000, "growth": 2.2, "max": 3, "shift": 0, "frag": 0, "req": 11},
+	{"name": "Lampy awaryjne", "desc": "szybciej chodzisz po stacji", "base": 9000, "growth": 2.2, "max": 3, "shift": 0, "frag": 0, "req": 11},
+	{"name": "Nadajnik", "desc": "odpowiedz im (koniec rozdziału)", "base": 250000, "growth": 1.0, "max": 1, "shift": 0, "frag": 16, "req": 11},
 ]
 
 const COMMON: Array[String] = ["boja meteorologiczna", "radiolatarnia", "kuter rybacki", "telemetria satelity", "krótkofalowiec", "prognoza dla żeglugi"]
@@ -157,6 +195,22 @@ class Sig:
 	var rare := false
 	var anomaly := false
 	var hopper := false
+	var next_freq := 0.5      # dokad skoczy (widoczne z Namiernikiem)
+	# glos
+	var vseq: Array[String] = []
+	var v_idx := 0
+	var v_pos := 0.0
+	var v_gap := 0.0
+	var v_rate := 1.0
+	var v_mix := 1.0          # 1 = sam glos, mniej = glos pod tonem
+	var v_off := 0.0
+	var v_lpa := 0.5
+	var v_hp := 0.0
+	var v_hpx := 0.0
+	var v_lp1 := 0.0
+	var v_lp2 := 0.0
+	var v_rm := 0.0
+	var digits := ""
 	var burst := false
 	var hop_t := 0.0
 	var life := -1.0          # <0 = bez limitu
@@ -273,6 +327,15 @@ var enc_left := 0.0
 var enc_clock := 0.0
 var enc_strength := 0.0
 var enc_sig: Sig
+var voice: Dictionary = {}     # slowo -> probki (PackedFloat32Array)
+var voice_ok := false
+var os_sig: Sig               # jednorazowy szept (straszaki)
+var enc_mode := 0             # 0 = Strojenie (zlap sygnal), 1 = Cisza (uciekaj przed nim)
+var enc_lunge_cd := 2.5
+var enc_lunge_t := 0.0
+var enc_lunge_dir := 1.0
+var shop_page := 0
+var btn_page: Button
 
 
 func _ready() -> void:
@@ -302,6 +365,12 @@ func _ready() -> void:
 	enc_sig.tone = 120.0
 	enc_sig.unit = 0.2
 	_make_pattern(enc_sig, 0.8)
+	_load_voice()
+	if voice_ok:
+		enc_sig.vseq = ["sluchamy", "__", "nie_odpowiadaj", "__"]
+		enc_sig.v_rate = 0.62
+		enc_sig.v_mix = 0.55
+	os_sig = Sig.new()
 	_load_game()
 	tut = 99 if (shift_no > 0 or st.flags.has("tut_done")) else 0
 
@@ -320,9 +389,13 @@ func _ready() -> void:
 	btn_reset.pressed.connect(_on_reset_pressed)
 	btn_band = _make_button(Vector2(840, 642), Vector2(350, 44), 16)
 	btn_band.pressed.connect(_on_band_pressed)
+	btn_page = _make_button(Vector2(840, 600), Vector2(350, 36), 15)
+	btn_page.pressed.connect(_on_page_pressed)
 	for i in UPS.size():
 		@warning_ignore("integer_division")
-		var pos := Vector2(90 + (i % 2) * 560, 290 + (i / 2) * 52)
+		var slot := i % SHOP_PAGE_SIZE
+		@warning_ignore("integer_division")
+		var pos := Vector2(90 + (slot % 2) * 560, 290 + (slot / 2) * 52)
 		var b := _make_button(pos, Vector2(540, 46), 15)
 		b.pressed.connect(_buy.bind(i))
 		btn_up.append(b)
@@ -473,6 +546,11 @@ func _on_reset_pressed() -> void:
 	_set_state(State.TITLE)
 
 
+func _on_page_pressed() -> void:
+	shop_page = 1 - shop_page
+	_set_state(State.STATION)
+
+
 func _on_band_pressed() -> void:
 	band = 1 - band
 	_save_game()
@@ -499,8 +577,13 @@ func _set_state(s: State) -> void:
 		btn_start.text = "Rozpocznij zmianę" if shift_no == 0 else "Kontynuuj"
 	else:
 		btn_start.text = "Noc %d  >" % (shift_no + 1)
-	for b in btn_up:
-		b.visible = s == State.STATION
+	if levels[U_DEEP] == 0:
+		shop_page = 0
+	for i in btn_up.size():
+		@warning_ignore("integer_division")
+		btn_up[i].visible = s == State.STATION and (i / SHOP_PAGE_SIZE) == shop_page
+	btn_page.visible = s == State.STATION and levels[U_DEEP] > 0
+	btn_page.text = "Sprzęt: %s  (zmień)" % ("ROZDZIAŁ II" if shop_page == 1 else "ROZDZIAŁ I")
 	pm = C_MAIN_DEEP if band == 1 else C_MAIN
 	pd = C_DIM_DEEP if band == 1 else C_DIM
 	_style_buttons()
@@ -559,6 +642,8 @@ func _start_shift() -> void:
 		_spawn()
 	spawn_cd = 1.0
 	st.frags = fragments_got.size()
+	st.move_time = 1.3 * (1.0 - 0.15 * levels[U_LIGHTS])
+	st.pres_step = 13.0 + 3.0 * levels[U_LOCKS]
 	st.start_night(shift_no, shift_length() + NIGHT_SLACK)
 	msg_text = "Noc %d. Konsola czeka w pokoju radiowym." % shift_no
 	msg_t = 8.0
@@ -618,7 +703,10 @@ func up_cost(i: int) -> int:
 
 
 func up_unlocked(i: int) -> bool:
-	return shift_no >= int(UPS[i]["shift"]) and fragments_got.size() >= int(UPS[i]["frag"])
+	var u := UPS[i]
+	if u.has("req") and levels[int(u["req"])] == 0:
+		return false
+	return shift_no >= int(u["shift"]) and fragments_got.size() >= int(u["frag"])
 
 
 func up_maxed(i: int) -> bool:
@@ -642,7 +730,7 @@ func _refresh_buttons() -> void:
 		var b := btn_up[i]
 		var u := UPS[i]
 		if not up_unlocked(i):
-			if int(u["shift"]) > shift_no + 2 or int(u["frag"]) >= 8:
+			if int(u["shift"]) > shift_no + 2:
 				b.text = "- - -"   # za daleko, zeby zaprzatac tym glowe
 			elif int(u["frag"]) > 0:
 				b.text = "[ zablokowane ]  odbierz fragmenty transmisji: %d" % int(u["frag"])
@@ -699,6 +787,7 @@ func _spawn() -> void:
 		s.label = "przekaz skaczący"
 		s.tone = randf_range(900.0, 1100.0)
 		s.unit = randf_range(0.04, 0.06)
+		_plan_hop(s)
 	elif roll < 0.22 + rare_chance:
 		s.rare = true
 		s.width = 0.008
@@ -706,6 +795,11 @@ func _spawn() -> void:
 		s.value = randi_range(25, 40)
 		s.need = 3.5
 		s.label = (DEEP_RARE if deep else RARE).pick_random()
+		if voice_ok and (s.label == "stacja numeryczna" or s.label == "rozkaz szyfrowany"):
+			_make_numbers(s)
+		elif voice_ok and s.label == "głos spod lodu":
+			s.vseq = ["operator", "_", "k7", "__", "sluchamy", "__", "__"]
+			s.v_rate = 0.82
 		s.tone = randf_range(300.0, 450.0)
 		s.unit = randf_range(0.10, 0.16)
 	else:
@@ -721,6 +815,13 @@ func _spawn() -> void:
 	signals.append(s)
 
 
+func _plan_hop(s: Sig) -> void:
+	var jump := randf_range(0.06, 0.14) * (1.0 if randf() < 0.5 else -1.0)
+	if s.freq + jump < 0.05 or s.freq + jump > 0.95:
+		jump = -jump
+	s.next_freq = s.freq + jump
+
+
 func _spawn_burst() -> void:
 	# impuls: krotko zyje, duzo daje
 	var s := Sig.new()
@@ -729,13 +830,13 @@ func _spawn_burst() -> void:
 	s.width = 0.014
 	s.value = randi_range(50, 70)
 	s.need = 1.4
-	s.life = 7.0
+	s.life = 7.0 + 3.0 * levels[U_HYDRO]
 	s.label = "IMPULS"
 	s.tone = randf_range(1200.0, 1400.0)
 	s.unit = 0.035
 	_make_pattern(s, 0.8)
 	signals.append(s)
-	_log("! impuls na %s - 7 s !" % _mhz(s.freq))
+	_log("! impuls na %s - %d s !" % [_mhz(s.freq), int(s.life)])
 	_blip(1320.0, 0.25)
 
 
@@ -752,6 +853,10 @@ func _spawn_anomaly() -> void:
 	s.tone = randf_range(170.0, 220.0) * (0.6 if band == 1 else 1.0)
 	s.unit = randf_range(0.22, 0.3)
 	_make_pattern(s, 0.7)
+	if voice_ok:
+		s.vseq = ["sluchamy", "__", "k7", "_", "operator", "__", "nie_odpowiadaj", "__", "__"]
+		s.v_rate = 0.7
+		s.v_mix = 0.6
 	signals.append(s)
 	_log("... coś nowego na paśmie ...")
 
@@ -783,10 +888,8 @@ func _update_signals(delta: float, manual: bool) -> void:
 			s.hop_t -= delta
 			if s.hop_t <= 0.0:
 				s.hop_t = randf_range(3.0, 4.5)
-				var jump := randf_range(0.06, 0.14) * (1.0 if randf() < 0.5 else -1.0)
-				if s.freq + jump < 0.05 or s.freq + jump > 0.95:
-					jump = -jump
-				s.freq += jump
+				s.freq = s.next_freq
+				_plan_hop(s)
 		if s.freq < 0.04 or s.freq > 0.96:
 			s.drift = -s.drift
 			s.freq = clampf(s.freq, 0.04, 0.96)
@@ -884,7 +987,7 @@ func _decoded(s: Sig, by_auto: bool) -> void:
 		_log("%s  >>> FRAGMENT TRANSMISJI ODEBRANY <<<  +%d" % [_mhz(s.freq), gain])
 		_blip(220.0, 0.6)
 	else:
-		_log("%s  %s%s  +%d" % [_mhz(s.freq), "[auto] " if by_auto else "", s.label, gain])
+		_log("%s  %s%s%s  +%d" % [_mhz(s.freq), "[auto] " if by_auto else "", s.label, ("  [" + s.digits + "]") if s.digits != "" else "", gain])
 		if not by_auto:
 			_blip(660.0 + 40.0 * mini(combo, 10), 0.12)
 
@@ -1211,6 +1314,15 @@ func _enc_start() -> void:
 	enc_dial = 0.5
 	enc_clock = randf() * 10.0
 	enc_freq = 0.5
+	# w pasmie glebokim co drugie spotkanie jest odwrocone: to ono szuka ciebie
+	enc_mode = 1 if (band == 1 and randf() < 0.5) else 0
+	if enc_mode == 1:
+		enc_freq = 0.08 if randf() < 0.5 else 0.92
+		enc_lunge_cd = randf_range(2.0, 3.0)
+		enc_lunge_t = 0.0
+		if not st.flags.has("enc2_seen"):
+			st.flags["enc2_seen"] = true
+			_say("Tym razem to ono stroi się do ciebie. Nie daj się namierzyć.")
 	enc_prog = 0.0
 	enc_left = ENC_TIME
 	enc_strength = 0.0
@@ -1223,7 +1335,52 @@ func _enc_start() -> void:
 		_say("Podręczny odbiornik łapie coś bardzo blisko. Dostrój się do tego, zanim ono dostroi się do ciebie.")
 
 
+func _enc_input(delta: float) -> void:
+	var dir := 0.0
+	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
+		dir -= 1.0
+	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
+		dir += 1.0
+	enc_dial = clampf(enc_dial + dir * ENC_KEY_SPEED * delta, 0.0, 1.0)
+	if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		var mp := get_local_mouse_position()
+		if ENC_PANEL.grow(24.0).has_point(mp):
+			var want := clampf((mp.x - ENC_PANEL.position.x) / ENC_PANEL.size.x, 0.0, 1.0)
+			enc_dial = move_toward(enc_dial, want, ENC_MOUSE_SPEED * delta)
+
+
+func _enc_tick_silence(delta: float) -> void:
+	# sygnal goni wskaznik; co chwile ostrzega (zolknie) i skacze
+	var chase := ENC2_CHASE + ENC2_CHASE_PER_FRAG * fragments_got.size()
+	if enc_lunge_t > 0.0:
+		enc_lunge_t -= delta
+		enc_freq = clampf(enc_freq + enc_lunge_dir * ENC2_LUNGE * delta, 0.0, 1.0)
+	else:
+		enc_freq = move_toward(enc_freq, enc_dial, chase * delta)
+		enc_lunge_cd -= delta
+		if enc_lunge_cd <= 0.0:
+			enc_lunge_cd = randf_range(2.2, 3.4)
+			enc_lunge_t = ENC2_LUNGE_TIME
+			enc_lunge_dir = 1.0 if enc_dial >= enc_freq else -1.0
+			_blip(140.0, 0.2)
+
+	_enc_input(delta)
+	enc_strength = clampf(1.0 - absf(enc_dial - enc_freq) / ENC_WIDTH, 0.0, 1.0)
+	if enc_strength >= LOCK_THRESHOLD:
+		enc_prog += delta
+	else:
+		enc_prog = maxf(enc_prog - delta * 0.15, 0.0)
+	enc_left -= delta
+	if enc_prog >= ENC2_CAUGHT:
+		_enc_end(false)
+	elif enc_left <= 0.0:
+		_enc_end(true)
+
+
 func _enc_tick(delta: float) -> void:
+	if enc_mode == 1:
+		_enc_tick_silence(delta)
+		return
 	# cel plywa tym szybciej, im wiecej fragmentow odebrano
 	var speed := minf(ENC_BASE_SPEED + ENC_SPEED_PER_FRAG * fragments_got.size(), ENC_MAX_SPEED)
 	if enc_strength >= LOCK_THRESHOLD:
@@ -1259,7 +1416,7 @@ func _enc_tick(delta: float) -> void:
 
 func _enc_end(success: bool) -> void:
 	enc_on = false
-	_plog("SPOTKANIE koniec: %s (zostalo %.1fs)" % ["WYGRANE" if success else "przegrane", maxf(enc_left, 0.0)])
+	_plog("SPOTKANIE koniec: %s tryb=%s (zostalo %.1fs)" % ["WYGRANE" if success else "przegrane", "cisza" if enc_mode == 1 else "strojenie", maxf(enc_left, 0.0)])
 	st.resolve_presence(success)
 	if success:
 		var n := int(st.flags.get("whispers", 0))
@@ -1294,7 +1451,7 @@ func _on_penalty() -> void:
 		_say("Budzisz się rano przy konsoli. Nie pamiętasz nocy. Taśmy są czyste. (-%d)" % all)
 		return
 	@warning_ignore("integer_division")
-	var lost := shift_data * (3 if penalties == 1 else 5) / 10
+	var lost := shift_data * ((3 if penalties == 1 else 5) - levels[U_SHIELD]) / 10
 	shift_data -= lost
 	if penalties == 1:
 		_say("Coś siedziało przy konsoli. Część zapisów jest nieczytelna. (-%d)" % lost)
@@ -1350,6 +1507,8 @@ func _scare_start(kind: String) -> void:
 	match kind:
 		"ghost_log":
 			_log("... " + GHOST_LINES.pick_random())
+			if randf() < 0.4:
+				_whisper(["sluchamy", "operator", "nie_odpowiadaj"].pick_random())
 			scare_kind = ""
 		"knock":
 			knock_left = 3
@@ -1357,6 +1516,10 @@ func _scare_start(kind: String) -> void:
 			scare_kind = ""
 		"readout":
 			scare_text = READOUT_WORDS.pick_random()
+			if scare_text == "SŁUCHAMY":
+				_whisper("sluchamy")
+			elif scare_text == "K-7":
+				_whisper("k7")
 			scare_t = 1.3
 			glitch_kick = 0.5
 		"spike":
@@ -1469,6 +1632,103 @@ func _dial_from_mouse() -> void:
 
 # ---------------------------------------------------------------- dzwiek
 
+func _load_voice() -> void:
+	# nagrania musza byc importowane bez kompresji (pliki .import obok .wav), inaczej nie da sie czytac probek
+	for key in VOICE_FILES:
+		var path: String = VOICE_DIR + String(VOICE_FILES[key]) + ".wav"
+		if not ResourceLoader.exists(path):
+			continue
+		var w := load(path) as AudioStreamWAV
+		if w == null or w.format != AudioStreamWAV.FORMAT_16_BITS or w.stereo:
+			push_warning("Glos: %s nie jest 16-bit mono bez kompresji, pomijam" % path)
+			continue
+		var d := w.data
+		var cnt := d.size() / 2
+		var out := PackedFloat32Array()
+		out.resize(cnt)
+		for i in cnt:
+			out[i] = d.decode_s16(i * 2) / 32768.0
+		voice[key] = out
+	voice_ok = voice.size() == VOICE_FILES.size()
+	if not voice.is_empty() and not voice_ok:
+		push_warning("Glos: wczytano %d z %d nagran, stacja numeryczna zostaje przy tonach" % [voice.size(), VOICE_FILES.size()])
+
+
+func _make_numbers(s: Sig) -> void:
+	# komunikat stacji numerycznej: dwie grupy po trzy cyfry, powtorzone
+	var g1 := ""
+	var g2 := ""
+	for i in 3:
+		g1 += str(randi() % 10)
+		g2 += str(randi() % 10)
+	var seq: Array[String] = ["uwaga", "_", "grupa"]
+	for c in g1:
+		seq.append(c)
+	seq.append_array(["_", "grupa"])
+	for c in g2:
+		seq.append(c)
+	seq.append_array(["_", "powtarzam", "_", "grupa"])
+	for c in g1:
+		seq.append(c)
+	seq.append_array(["_", "grupa"])
+	for c in g2:
+		seq.append(c)
+	seq.append_array(["_", "koniec", "__", "__"])
+	s.vseq = seq
+	s.v_idx = randi() % seq.size()   # wpadasz w srodek nadawania
+	s.digits = "%s %s" % [g1, g2]
+
+
+func _whisper(word: String) -> void:
+	if not voice_ok or not voice.has(word):
+		return
+	os_sig.vseq = [word, "__"]
+	os_sig.v_idx = 0
+	os_sig.v_pos = 0.0
+	os_sig.v_gap = 0.0
+	os_sig.v_rate = 0.6
+	os_sig.v_off = 0.4
+	os_sig.v_lpa = 1.0 - exp(-TAU * 1400.0 / MIX_RATE)
+
+
+func _voice_sample(s: Sig) -> float:
+	# kolejna probka komunikatu; tokeny "_" i "__" to pauzy
+	if s.v_gap > 0.0:
+		s.v_gap -= 1.0 / MIX_RATE
+		return 0.0
+	var tok := s.vseq[s.v_idx]
+	if tok == "_" or tok == "__":
+		s.v_gap = VOICE_PAUSE if tok == "_" else VOICE_LONG
+		s.v_idx = (s.v_idx + 1) % s.vseq.size()
+		return 0.0
+	if not voice.has(tok):
+		s.v_idx = (s.v_idx + 1) % s.vseq.size()
+		return 0.0
+	var clip: PackedFloat32Array = voice[tok]
+	var i0 := int(s.v_pos)
+	if i0 >= clip.size() - 1:
+		s.v_pos = 0.0
+		s.v_gap = VOICE_WORD_GAP
+		s.v_idx = (s.v_idx + 1) % s.vseq.size()
+		return 0.0
+	var fr := s.v_pos - i0
+	var x := lerpf(clip[i0], clip[i0 + 1], fr)
+	s.v_pos += s.v_rate
+	# filtr radiowy: obciete basy i gora, przester, a przy rozstrojeniu "kaczy" pogłos modulacji
+	s.v_hp = 0.9 * (s.v_hp + x - s.v_hpx)
+	s.v_hpx = x
+	s.v_lp1 += s.v_lpa * (s.v_hp - s.v_lp1)
+	s.v_lp2 += s.v_lpa * (s.v_lp1 - s.v_lp2)
+	var y := tanh(s.v_lp2 * RADIO_DRIVE) / tanh(RADIO_DRIVE)
+	var k := clampf(s.v_off, 0.0, 1.0)
+	if k > 0.02:
+		s.v_rm += TAU * (40.0 + 160.0 * k) / MIX_RATE
+		if s.v_rm > TAU:
+			s.v_rm -= TAU
+		y = lerpf(y, y * cos(s.v_rm), k)
+	return y
+
+
 func _blip(freq: float, length: float) -> void:
 	blip_freq = freq
 	blip_len = length
@@ -1511,6 +1771,8 @@ func _fill_audio() -> void:
 				var bend := 60.0 if s.anomaly else 350.0
 				s.cur_inc = TAU * absf(s.tone + off * bend) / MIX_RATE
 				s.cur_amp = 0.24 * pow(1.0 - absf(off) / reach, 1.5)
+				s.v_off = absf(off)
+				s.v_lpa = 1.0 - exp(-TAU * lerpf(RADIO_LP_TUNED, RADIO_LP_OFF, clampf(absf(off) / 2.0, 0.0, 1.0)) / MIX_RATE)
 				near.append(s)
 
 	if enc:
@@ -1520,7 +1782,10 @@ func _fill_audio() -> void:
 		if absf(eoff) < 8.0:
 			enc_sig.cur_inc = TAU * absf(enc_sig.tone + eoff * 25.0) / MIX_RATE
 			enc_sig.cur_amp = 0.3 * pow(1.0 - absf(eoff) / 8.0, 1.5)
+			enc_sig.v_off = absf(eoff)
+			enc_sig.v_lpa = 1.0 - exp(-TAU * lerpf(RADIO_LP_TUNED, RADIO_LP_OFF, clampf(absf(eoff) / 2.0, 0.0, 1.0)) / MIX_RATE)
 			near.append(enc_sig)
+	var whisper_on := not os_sig.vseq.is_empty()
 
 	var step := 1.0 / MIX_RATE
 	var blip_inc := TAU * blip_freq / MIX_RATE
@@ -1535,7 +1800,16 @@ func _fill_audio() -> void:
 			v += sin(hum_phase) * 0.014 + sin(hum_phase * 2.0) * 0.007
 		if storm and randf() < 0.0015:
 			v += randf_range(-0.35, 0.35)
+		if whisper_on:
+			v += _voice_sample(os_sig) * 0.22
+			if os_sig.v_idx > 0:
+				os_sig.vseq.clear()
+				whisper_on = false
 		for s in near:
+			if not s.vseq.is_empty():
+				v += _voice_sample(s) * s.cur_amp * VOICE_GAIN
+				if s.v_mix >= 1.0:
+					continue
 			var gate := float(s.pattern[int(t_audio / s.unit) % s.pattern.size()])
 			s.env = lerpf(s.env, gate, 0.004 if s.anomaly else 0.02)
 			s.phase += s.cur_inc
@@ -1546,7 +1820,7 @@ func _fill_audio() -> void:
 				s.phase2 += s.cur_inc * 1.503
 				if s.phase2 > TAU:
 					s.phase2 -= TAU
-				v += (sin(s.phase) + 0.6 * sin(s.phase2)) * s.env * s.cur_amp
+				v += (sin(s.phase) + 0.6 * sin(s.phase2)) * s.env * s.cur_amp * (1.0 if s.vseq.is_empty() else s.v_mix)
 			else:
 				v += sin(s.phase) * s.env * s.cur_amp
 		if blip_left > 0.0:
@@ -1601,7 +1875,7 @@ func _draw() -> void:
 
 func _draw_title() -> void:
 	_text(Vector2(0, 250), "NASŁUCH", 96, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	_text(Vector2(0, 310), "prototyp 0.7", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 310), "prototyp 0.9", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 400), "Nocna zmiana na odludnej stacji nasłuchowej.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 436), "Słuchaj uważnie.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	if shift_no > 0:
@@ -1653,6 +1927,15 @@ func _draw_shift() -> void:
 		var px := BAND.position.x + i * bw
 		var ph := h * BAND.size.y
 		draw_rect(Rect2(px + 1.0, BAND.end.y - ph, bw - 2.0, ph), pm.lerp(pd, 1.0 - h).lerp(C_ODD, odd).lerp(C_HOT, hot))
+
+	# Namiernik: znacznik miejsca, w ktore zaraz skoczy przekaz
+	if levels[U_TRACK] > 0:
+		for s in signals:
+			if s.hopper:
+				var nx := BAND.position.x + s.next_freq * BAND.size.x
+				var soon := clampf(1.0 - s.hop_t / 4.5, 0.2, 1.0)
+				draw_line(Vector2(nx, BAND.position.y + 40.0), Vector2(nx, BAND.end.y), Color(C_HOT, 0.25 + 0.5 * soon), 1.0)
+				draw_colored_polygon(PackedVector2Array([Vector2(nx - 6.0, BAND.position.y + 30.0), Vector2(nx + 6.0, BAND.position.y + 30.0), Vector2(nx, BAND.position.y + 40.0)]), Color(C_HOT, 0.3 + 0.6 * soon))
 
 	# straszak: cos stroi sie dokladnie tam, gdzie ty
 	if scare_kind == "spike":
@@ -1798,6 +2081,8 @@ func _draw_station() -> void:
 	else:
 		_text(Vector2(0, 90), "DZIEŃ - ZAOPATRZENIE", 44, pm, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 172), "DO WYDANIA: %d" % total_data, 32, C_HOT, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	if levels[U_TX] > 0:
+		_text(Vector2(90, 624), "NADAJNIK GOTOWY. Rozdział III (Martwe pasmo) jest w budowie.", 17, C_ODD)
 
 	var total := FRAGMENTS.size()
 	if new_fragment != "":
@@ -1806,7 +2091,7 @@ func _draw_station() -> void:
 	elif not fragments_got.is_empty():
 		var hint := "Fragmenty transmisji: %d/%d" % [fragments_got.size(), total]
 		if fragments_got.size() >= total:
-			hint += "   -   KONIEC PROTOTYPU. Dziękuję za nasłuch."
+			hint += "   -   zostało im odpowiedzieć: zbuduj Nadajnik" if levels[U_TX] == 0 else "   -   komplet"
 		elif fragments_got.size() >= SHALLOW_FRAGS and band == 0:
 			hint += "   -   reszta nadaje niżej, w paśmie głębokim"
 		_text(Vector2(0, 212), hint, 16, pd, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
@@ -1817,7 +2102,13 @@ func _draw_station() -> void:
 
 func _draw_encounter() -> void:
 	var r := ENC_PANEL
-	_text(Vector2(0, r.position.y - 8.0), "COŚ TU NADAJE.  DOSTRÓJ SIĘ:  A / D  albo przeciągnij myszą", 16, C_ODD, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	var silence := enc_mode == 1
+	var warn := silence and enc_lunge_t <= 0.0 and enc_lunge_cd < ENC2_WARN
+	var sig_col := C_HOT if (warn or (silence and enc_lunge_t > 0.0)) else C_ODD
+	if silence:
+		_text(Vector2(0, r.position.y - 8.0), "ONO CIĘ NAMIERZA.  UCIEKAJ WSKAŹNIKIEM:  A / D  albo mysz.  Żółte = zaraz skoczy", 16, C_ODD, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	else:
+		_text(Vector2(0, r.position.y - 8.0), "COŚ TU NADAJE.  DOSTRÓJ SIĘ:  A / D  albo przeciągnij myszą", 16, C_ODD, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	draw_rect(r, Color(0.0, 0.0, 0.0, 0.8))
 	draw_rect(r, C_ODD, false, 2.0)
 	var n := 100
@@ -1827,9 +2118,14 @@ func _draw_encounter() -> void:
 		var d := (f - enc_freq) / (ENC_WIDTH * 1.2)
 		var h := minf(noise_bars[i] * 0.22 + exp(-d * d) * 0.75, 0.96)
 		var ph := h * (r.size.y - 4.0)
-		draw_rect(Rect2(r.position.x + i * bw + 1.0, r.end.y - 2.0 - ph, bw - 2.0, ph), Color(C_ODD, 0.35 + 0.65 * h))
+		draw_rect(Rect2(r.position.x + i * bw + 1.0, r.end.y - 2.0 - ph, bw - 2.0, ph), Color(sig_col if h > 0.3 else C_ODD, 0.35 + 0.65 * h))
 	var dx := r.position.x + enc_dial * r.size.x
 	draw_line(Vector2(dx, r.position.y - 6.0), Vector2(dx, r.end.y + 6.0), C_HOT, 2.0)
 	# postep strojenia (fiolet) i uciekajacy czas (zolty)
+	if silence:
+		# tu pasek jest zly: pokazuje, jak bardzo cie namierzylo
+		draw_rect(Rect2(r.position.x, r.end.y + 8.0, r.size.x * clampf(enc_prog / ENC2_CAUGHT, 0.0, 1.0), 6.0), C_HOT)
+		draw_rect(Rect2(r.position.x, r.end.y + 18.0, r.size.x * clampf(enc_left / ENC_TIME, 0.0, 1.0), 4.0), C_ODD)
+		return
 	draw_rect(Rect2(r.position.x, r.end.y + 8.0, r.size.x * clampf(enc_prog / ENC_NEED, 0.0, 1.0), 6.0), C_ODD)
 	draw_rect(Rect2(r.position.x, r.end.y + 18.0, r.size.x * clampf(enc_left / ENC_TIME, 0.0, 1.0), 4.0), C_HOT)
