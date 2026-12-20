@@ -1,5 +1,5 @@
 extends Control
-## NASLUCH - prototyp 0.9 (glos: stacja numeryczna, anomalia i spotkania mowia nagranym glosem przez filtr radiowy)
+## NASLUCH - prototyp 0.10 (muzyka: petle z Suno na osobnej szynie, reaguja na stacje)
 ## Nowe: wygodniejsze strojenie (przyspieszenie klawiszy, AFC, skaner),
 ## pasmo glebokie z nowymi typami sygnalow, kolejne automaty, fragmenty 9-16.
 
@@ -86,6 +86,18 @@ const RADIO_HP := 380.0           # filtr radiowy: obciecie basow (Hz)
 const RADIO_LP_TUNED := 3000.0    # ...i gory, gdy dostrojone
 const RADIO_LP_OFF := 750.0       # ...gdy rozstrojone: glos zduszony
 const RADIO_DRIVE := 2.4          # przesterowanie
+
+# --- muzyka: petle na osobnej szynie "Muzyka" z filtrem dolnoprzepustowym
+const MUSIC := {
+	"tytul": "res://audio/petle/tytul.ogg",
+	"r1": "res://audio/petle/rozdzial1.ogg",
+	"r2": "res://audio/petle/rozdzial2.ogg",
+	"r3": "res://audio/petle/rozdzial3.ogg",
+}
+const MUSIC_XFADE := 2.5          # przejscie miedzy utworami (s)
+const MUSIC_DB_MENU := -8.0       # glosnosc na ekranie tytulowym i w dzien
+const MUSIC_DB_STATION := -13.0   # w widoku stacji
+const MUSIC_DB_CONSOLE := -19.0   # przy konsoli: radio jest wazniejsze
 
 # "shift": po ktorej zmianie sie odblokowuje, "frag": ile fragmentow trzeba miec
 const UPS: Array[Dictionary] = [
@@ -283,6 +295,17 @@ var btn_reset: Button
 var btn_band: Button
 var btn_up: Array[Button] = []
 var slider: HSlider
+var slider_music: HSlider
+var music_volume := 0.7
+var mus_players: Array[AudioStreamPlayer] = []
+var mus_cur := 0                # ktory odtwarzacz gra teraz
+var mus_track := ""
+var mus_fade := 1.0             # 0..1 postep przejscia
+var mus_lp: AudioEffectLowPassFilter
+var mus_bus := -1
+var mus_cut := 20000.0
+var mus_db := MUSIC_DB_MENU
+var mus_wob := 0.0
 
 var st: Station
 var btn_act: Array[Button] = []
@@ -417,6 +440,19 @@ func _ready() -> void:
 	slider.value_changed.connect(_on_volume_changed)
 	slider.drag_ended.connect(_on_volume_drag_ended)
 	add_child(slider)
+
+	slider_music = HSlider.new()
+	slider_music.position = Vector2(190, 616)
+	slider_music.size = Vector2(220, 24)
+	slider_music.min_value = 0.0
+	slider_music.max_value = 1.0
+	slider_music.step = 0.05
+	slider_music.value = music_volume
+	slider_music.focus_mode = Control.FOCUS_NONE
+	slider_music.value_changed.connect(_on_music_volume_changed)
+	slider_music.drag_ended.connect(_on_volume_drag_ended)
+	add_child(slider_music)
+	_setup_music()
 	_apply_volume()
 
 	# kineskop: nakladka na caly obraz
@@ -476,6 +512,93 @@ func _apply_volume() -> void:
 	AudioServer.set_bus_volume_db(0, linear_to_db(maxf(volume, 0.001)))
 
 
+func _on_music_volume_changed(v: float) -> void:
+	music_volume = v
+
+
+func _setup_music() -> void:
+	# osobna szyna, zeby filtr dzialal tylko na muzyke, a nie na radio
+	mus_bus = AudioServer.bus_count
+	AudioServer.add_bus(mus_bus)
+	AudioServer.set_bus_name(mus_bus, "Muzyka")
+	AudioServer.set_bus_send(mus_bus, "Master")
+	mus_lp = AudioEffectLowPassFilter.new()
+	mus_lp.cutoff_hz = 20000.0
+	AudioServer.add_bus_effect(mus_bus, mus_lp)
+	for i in 2:
+		var pl := AudioStreamPlayer.new()
+		pl.bus = "Muzyka"
+		pl.volume_db = -80.0
+		add_child(pl)
+		mus_players.append(pl)
+
+
+func _music_want() -> String:
+	if state == State.TITLE or state == State.STATION:
+		return "tytul"
+	if band == 1 and levels[U_TX] > 0:
+		return "r3"   # po odpowiedzi Nadajnikiem muzyka sie zmienia
+	return "r2" if band == 1 else "r1"
+
+
+func _music_tick(delta: float) -> void:
+	if mus_players.is_empty():
+		return
+	var want := _music_want()
+	if want != mus_track and ResourceLoader.exists(MUSIC[want]):
+		mus_track = want
+		mus_cur = 1 - mus_cur
+		var pl := mus_players[mus_cur]
+		var stream: AudioStream = load(MUSIC[want])
+		if stream is AudioStreamOggVorbis:
+			(stream as AudioStreamOggVorbis).loop = true
+		pl.stream = stream
+		pl.volume_db = -80.0
+		pl.play()
+		mus_fade = 0.0
+	mus_fade = minf(mus_fade + delta / MUSIC_XFADE, 1.0)
+
+	# docelowa glosnosc i barwa zaleza od tego, co dzieje sie w stacji
+	var tdb := MUSIC_DB_MENU
+	var tcut := 20000.0
+	var twob := 0.0
+	if state == State.NIGHT:
+		tdb = MUSIC_DB_STATION
+	elif state == State.SHIFT:
+		tdb = MUSIC_DB_CONSOLE
+	if state == State.NIGHT or state == State.SHIFT:
+		tcut = lerpf(14000.0, 6000.0, dread())
+		if st.pres_room >= 0:
+			tcut = 1800.0          # cos jest w stacji: muzyka gestnieje i plywa
+			twob = 1.0
+		if not st.power:
+			tcut = 380.0           # bez pradu wszystko slychac jak przez sciane
+			tdb -= 4.0
+		if enc_on:
+			tcut = 500.0
+			tdb -= 8.0
+			twob = 1.0
+		if flash_t > 0.0:
+			tdb -= 20.0
+	var k := clampf(delta * 3.0, 0.0, 1.0)
+	mus_db = lerpf(mus_db, tdb, k)
+	mus_cut = exp(lerpf(log(mus_cut), log(tcut), k))
+	mus_lp.cutoff_hz = mus_cut
+	mus_wob = lerpf(mus_wob, twob, k)
+
+	var vol_db := mus_db + linear_to_db(maxf(music_volume, 0.001))
+	var wob := 1.0 - mus_wob * (0.025 + 0.02 * sin(Time.get_ticks_msec() * 0.0021))
+	for i in 2:
+		var pl := mus_players[i]
+		if pl.stream == null:
+			continue
+		var f := mus_fade if i == mus_cur else 1.0 - mus_fade
+		pl.volume_db = vol_db + linear_to_db(maxf(f, 0.0001))
+		pl.pitch_scale = wob
+		if i != mus_cur and mus_fade >= 1.0 and pl.playing:
+			pl.stop()
+
+
 func _on_volume_changed(v: float) -> void:
 	volume = v
 	_apply_volume()
@@ -495,6 +618,7 @@ func _save_game() -> void:
 	cf.set_value("game", "flags", st.flags)
 	cf.set_value("game", "visited", st.visited)
 	cf.set_value("settings", "volume", volume)
+	cf.set_value("settings", "music", music_volume)
 	cf.save(SAVE_PATH)
 
 
@@ -521,6 +645,7 @@ func _load_game() -> void:
 	if levels[U_DEEP] == 0:
 		band = 0
 	volume = clampf(float(cf.get_value("settings", "volume", 0.6)), 0.0, 1.0)
+	music_volume = clampf(float(cf.get_value("settings", "music", 0.7)), 0.0, 1.0)
 
 
 func _on_reset_pressed() -> void:
@@ -565,6 +690,7 @@ func _set_state(s: State) -> void:
 	var menu := s == State.TITLE or s == State.STATION
 	btn_start.visible = menu
 	slider.visible = menu
+	slider_music.visible = menu
 	for a in btn_act:
 		a.visible = false
 	act_refresh = 0.0
@@ -1086,6 +1212,7 @@ func _process(delta: float) -> void:
 	crt_mat.set_shader_parameter("glitch", glitch)
 	crt_mat.set_shader_parameter("dim", dim)
 
+	_music_tick(delta)
 	_fill_audio()
 	queue_redraw()
 
@@ -1871,11 +1998,13 @@ func _draw() -> void:
 	if state == State.TITLE or state == State.STATION:
 		_text(Vector2(90, 672), "Głośność", 18, C_DIM)
 		_text(Vector2(420, 672), "%d%%" % roundi(volume * 100.0), 18, C_DIM)
+		_text(Vector2(90, 634), "Muzyka", 18, C_DIM)
+		_text(Vector2(420, 634), "%d%%" % roundi(music_volume * 100.0), 18, C_DIM)
 
 
 func _draw_title() -> void:
 	_text(Vector2(0, 250), "NASŁUCH", 96, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	_text(Vector2(0, 310), "prototyp 0.9", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 310), "prototyp 0.10", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 400), "Nocna zmiana na odludnej stacji nasłuchowej.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 436), "Słuchaj uważnie.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	if shift_no > 0:
