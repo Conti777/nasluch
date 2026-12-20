@@ -1,5 +1,5 @@
 extends Control
-## NASLUCH - prototyp 0.10 (muzyka: petle z Suno na osobnej szynie, reaguja na stacje)
+## NASLUCH - prototyp 0.12 (cala muzyka z kodu: music.gd; klawisz M przelacza kod / Suno)
 ## Nowe: wygodniejsze strojenie (przyspieszenie klawiszy, AFC, skaner),
 ## pasmo glebokie z nowymi typami sygnalow, kolejne automaty, fragmenty 9-16.
 
@@ -94,6 +94,9 @@ const MUSIC := {
 	"r2": "res://audio/petle/rozdzial2.ogg",
 	"r3": "res://audio/petle/rozdzial3.ogg",
 }
+const CodeMusic := preload("res://music.gd")
+const MUSIC_CODE_TRACKS := ["tytul", "r1", "r2", "r3"]   # te utwory moga grac z kodu zamiast z pliku
+const MUSIC_CODE_MODE := {"tytul": 0, "r1": 1, "r2": 2, "r3": 3}
 const MUSIC_XFADE := 2.5          # przejscie miedzy utworami (s)
 const MUSIC_DB_MENU := -8.0       # glosnosc na ekranie tytulowym i w dzien
 const MUSIC_DB_STATION := -13.0   # w widoku stacji
@@ -306,6 +309,12 @@ var mus_bus := -1
 var mus_cut := 20000.0
 var mus_db := MUSIC_DB_MENU
 var mus_wob := 0.0
+var music_code := true          # true = muzyka z kodu tam, gdzie jest dostepna
+var code_music: CodeMusic
+var code_pb: AudioStreamGeneratorPlayback
+var code_player := -1            # ktory odtwarzacz gra muzyke z kodu
+var mus_note := ""
+var mus_note_t := 0.0
 
 var st: Station
 var btn_act: Array[Button] = []
@@ -545,16 +554,32 @@ func _music_tick(delta: float) -> void:
 	if mus_players.is_empty():
 		return
 	var want := _music_want()
-	if want != mus_track and ResourceLoader.exists(MUSIC[want]):
-		mus_track = want
+	var use_code := music_code and MUSIC_CODE_TRACKS.has(want)
+	var key := want + (":kod" if use_code else "")
+	if key != mus_track and (use_code or ResourceLoader.exists(MUSIC[want])):
+		mus_track = key
 		mus_cur = 1 - mus_cur
 		var pl := mus_players[mus_cur]
-		var stream: AudioStream = load(MUSIC[want])
-		if stream is AudioStreamOggVorbis:
-			(stream as AudioStreamOggVorbis).loop = true
-		pl.stream = stream
+		if code_player == mus_cur:
+			code_player = -1
+			code_pb = null
+		if use_code:
+			var gen := AudioStreamGenerator.new()
+			gen.mix_rate = CodeMusic.SR
+			gen.buffer_length = 0.3
+			pl.stream = gen
+			code_music = CodeMusic.new()
+			code_music.set_mode(int(MUSIC_CODE_MODE[want]))
+		else:
+			var stream: AudioStream = load(MUSIC[want])
+			if stream is AudioStreamOggVorbis:
+				(stream as AudioStreamOggVorbis).loop = true
+			pl.stream = stream
 		pl.volume_db = -80.0
 		pl.play()
+		if use_code:
+			code_player = mus_cur
+			code_pb = pl.get_stream_playback() as AudioStreamGeneratorPlayback
 		mus_fade = 0.0
 	mus_fade = minf(mus_fade + delta / MUSIC_XFADE, 1.0)
 
@@ -597,6 +622,27 @@ func _music_tick(delta: float) -> void:
 		pl.pitch_scale = wob
 		if i != mus_cur and mus_fade >= 1.0 and pl.playing:
 			pl.stop()
+			if i == code_player:
+				code_player = -1
+				code_pb = null
+
+	# muzyka z kodu: dolicz tyle probek, ile odtwarzacz potrzebuje
+	if code_pb != null and code_music != null:
+		var night := state == State.NIGHT or state == State.SHIFT
+		code_music.dread = dread() if night else 0.0
+		code_music.presence = 1.0 if (night and (st.pres_room >= 0 or enc_on)) else 0.0
+		var n := code_pb.get_frames_available()
+		for j in n:
+			var v := code_music.next()
+			code_pb.push_frame(Vector2(v, v))
+	mus_note_t = maxf(mus_note_t - delta, 0.0)
+
+
+func _toggle_music_source() -> void:
+	music_code = not music_code
+	mus_note = "MUZYKA: %s" % ("Z KODU" if music_code else "SUNO")
+	mus_note_t = 2.5
+	_save_game()
 
 
 func _on_volume_changed(v: float) -> void:
@@ -619,6 +665,7 @@ func _save_game() -> void:
 	cf.set_value("game", "visited", st.visited)
 	cf.set_value("settings", "volume", volume)
 	cf.set_value("settings", "music", music_volume)
+	cf.set_value("settings", "music_code", music_code)
 	cf.save(SAVE_PATH)
 
 
@@ -646,6 +693,7 @@ func _load_game() -> void:
 		band = 0
 	volume = clampf(float(cf.get_value("settings", "volume", 0.6)), 0.0, 1.0)
 	music_volume = clampf(float(cf.get_value("settings", "music", 0.7)), 0.0, 1.0)
+	music_code = bool(cf.get_value("settings", "music_code", true))
 
 
 func _on_reset_pressed() -> void:
@@ -1708,6 +1756,8 @@ func _night_input(event: InputEvent) -> void:
 	var ek := event as InputEventKey
 	if ek != null and ek.pressed and not ek.echo and ek.physical_keycode == KEY_E:
 		_do_action("console")
+	if ek != null and ek.pressed and not ek.echo and ek.physical_keycode == KEY_M:
+		_toggle_music_source()
 
 
 func _clock() -> String:
@@ -1717,12 +1767,19 @@ func _clock() -> String:
 
 
 func _input(event: InputEvent) -> void:
+	var mk := event as InputEventKey
+	if mk != null and mk.pressed and not mk.echo and mk.physical_keycode == KEY_M and state != State.SHIFT and state != State.NIGHT:
+		_toggle_music_source()
+		return
 	if state == State.NIGHT:
 		_night_input(event)
 		return
 	if state != State.SHIFT:
 		return
 	var key := event as InputEventKey
+	if key != null and key.pressed and not key.echo and key.physical_keycode == KEY_M:
+		_toggle_music_source()
+		return
 	if key != null and key.pressed and not key.echo and (key.physical_keycode == KEY_ESCAPE or key.physical_keycode == KEY_TAB):
 		_leave_console()
 		return
@@ -1993,6 +2050,8 @@ func _draw() -> void:
 		State.NIGHT:
 			_draw_night()
 	_draw_hint()
+	if mus_note_t > 0.0:
+		_text(Vector2(0, 30), mus_note, 16, Color(C_HOT, minf(mus_note_t, 1.0)), HORIZONTAL_ALIGNMENT_RIGHT, SCREEN.x - 30.0)
 	if flash_t > 0.0 and (state == State.SHIFT or state == State.NIGHT):
 		draw_rect(Rect2(Vector2.ZERO, SCREEN), Color(0.85, 0.75, 1.0, minf(flash_t, 0.8)))
 	if state == State.TITLE or state == State.STATION:
@@ -2004,7 +2063,7 @@ func _draw() -> void:
 
 func _draw_title() -> void:
 	_text(Vector2(0, 250), "NASŁUCH", 96, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
-	_text(Vector2(0, 310), "prototyp 0.10", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
+	_text(Vector2(0, 310), "prototyp 0.12", 22, C_DIM, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 400), "Nocna zmiana na odludnej stacji nasłuchowej.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	_text(Vector2(0, 436), "Słuchaj uważnie.", 22, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER, SCREEN.x)
 	if shift_no > 0:
